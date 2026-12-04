@@ -20,6 +20,8 @@ import { SessionStore } from "omp-actual-terminal/src/session-store.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { registerInternalScheme } from "../omomp-shared/internal-url.ts";
 import { omompTool, verbatim } from "../omomp-shared/tool-entry.ts";
+import { ContainerJob } from "./container-job.ts";
+import { hostJobRegistry, type JobHost, jobHostFor } from "./host-jobs.ts";
 import { containerRunning, execTransport } from "./komodo.ts";
 import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
@@ -243,7 +245,7 @@ function sendRawBytes(session: ExecSession, bytes: Uint8Array | undefined): void
 	}
 }
 
-async function terminateSession(session: ExecSession, mode: "graceful" | "immediate"): Promise<void> {
+async function terminateSession(session: ExecSession, mode: EndMode): Promise<void> {
 	switch (mode) {
 		case "graceful":
 			session.terminate();
@@ -261,10 +263,18 @@ async function terminateSession(session: ExecSession, mode: "graceful" | "immedi
 		);
 }
 
+type EndMode = "graceful" | "immediate";
+
+interface ContainerTransport {
+	readonly argv: readonly string[];
+	readonly env: Readonly<Record<string, string>>;
+}
+
 function registerContainerUrls(
 	store: SessionStore,
 	ensureEnv: (cwd: string) => Promise<PreparedEnv>,
 	getSession: (id: number, env: PreparedEnv) => ExecSession,
+	endSession: (session: ExecSession, mode: EndMode) => Promise<void>,
 ): void {
 	const router = InternalUrlRouter.instance();
 	const resolveCwd = (context?: ResolveContext | WriteContext): string => {
@@ -357,7 +367,7 @@ function registerContainerUrls(
 			}
 			const env = await ensureEnv(resolveCwd(context));
 			const session = getSession(id, env);
-			await terminateSession(session, "graceful");
+			await endSession(session, "graceful");
 			const result = await collectSession(session, 500, context?.signal, undefined, store);
 			await session.release();
 			store.remove(session.id);
@@ -375,7 +385,8 @@ function registerContainerUrls(
 }
 
 export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>): void {
-	const store = new SessionStore({ maxSessions: 64, lruProtectedCount: 8 });
+	const jobs = new Map<string, ContainerJob>();
+	const store = new SessionStore({ maxSessions: 64, lruProtectedCount: 8, onEvict: (session) => jobs.get(session.id)?.cancel() });
 	let lifecycle: "active" | "shutdown" = "active";
 	let nextSessionNumber = 1;
 	const getSession = (id: number, env: PreparedEnv): ExecSession => {
@@ -383,15 +394,71 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		if (!session || session.cwd !== env.root) throw new Error(`Unknown container session ${id} in environment ${env.root}.`);
 		return session;
 	};
+	const endSession = async (session: ExecSession, mode: EndMode): Promise<void> => {
+		const job = jobs.get(session.id);
+		job?.cancel();
+		try {
+			await terminateSession(session, mode);
+		} catch (error) {
+			job?.killFailed();
+			throw error;
+		}
+	};
+	const openSession = (host: JobHost, env: PreparedEnv, transport: ContainerTransport): ExecSession => {
+		const id = String(nextSessionNumber++);
+		const title = tr(`Container ${env.container}`, `容器 ${env.container}`);
+		let spawned: ExecSession | undefined;
+		let job: ContainerJob;
+		try {
+			job = ContainerJob.open(host, {
+				label: title,
+				command: transport.argv.join(" "),
+				cwd: env.root,
+				pids: () => (spawned !== undefined && !spawned.hasExited && spawned.pid !== undefined ? [spawned.pid] : []),
+				cancelled: () => {
+					if (spawned !== undefined) void endSession(spawned, "graceful").catch(() => undefined);
+				},
+				screen: () => spawned?.liveSnapshot(),
+				settledScreen: () => spawned?.settledSnapshot() ?? Promise.resolve(undefined),
+			});
+		} catch (error) {
+			throw new Error(`Could not open container PTY: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		jobs.set(id, job);
+		const settle = (session: ExecSession): void => {
+			if (jobs.get(id) === job) jobs.delete(id);
+			job.returned({ exitCode: session.exitCode, signal: session.signal, failureMessage: session.failureMessage });
+		};
+		try {
+			spawned = ExecSession.spawn(id, {
+				command: transport.argv,
+				shell: env.config.shell,
+				title,
+				cwd: env.root,
+				env: { ...process.env, ...transport.env },
+				cols: 120,
+				rows: 30,
+			});
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (jobs.get(id) === job) jobs.delete(id);
+			job.returned({ exitCode: null, signal: null, failureMessage: message });
+			throw new Error(`Could not open container PTY: ${message}`);
+		}
+		const session = spawned;
+		session.onScreenChange(() => job.screenChanged());
+		session.onExit(settle);
+		return session;
+	};
 
-	registerContainerUrls(store, ensureEnv, getSession);
+	registerContainerUrls(store, ensureEnv, getSession, endSession);
 
 	pi.on("session_shutdown", async () => {
 		lifecycle = "shutdown";
 		// Keep ownership until each local transport confirms exit. Killing km may leave the remote shell alive.
 		await Promise.all(
 			store.values().map(async (session) => {
-				await terminateSession(session, "immediate");
+				await endSession(session, "immediate");
 				await session.releaseForShutdown();
 				store.remove(session.id);
 			}),
@@ -418,16 +485,14 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 			if (!(await containerRunning(env.host, env.container))) {
 				throw new Error(`Container ${env.container} is not running. Call remote_env_init to prepare this worktree's environment.`);
 			}
+			const jobHost = jobHostFor(hostJobRegistry(), ctx);
+			if (jobHost.kind === "missing") {
+				throw new Error(
+					`Container PTY unavailable: every container session is an omp job, and omp's agent registry gives this session no job manager (${jobHost.reason}).`,
+				);
+			}
 			const transport = await execTransport(env.host, env.container, env.config.shell);
-			const session = ExecSession.spawn(String(nextSessionNumber++), {
-				command: transport.argv,
-				shell: env.config.shell,
-				title: tr(`Container ${env.container}`, `容器 ${env.container}`),
-				cwd: env.root,
-				env: { ...process.env, ...transport.env },
-				cols: 120,
-				rows: 30,
-			});
+			const session = openSession(jobHost.host, env, transport);
 			if (session.failureMessage) throw new Error(`Could not open container PTY: ${session.failureMessage}`);
 			store.insert(session);
 			sendRawBytes(session, params.input !== undefined ? encoder.encode(params.input) : undefined);
