@@ -6,6 +6,7 @@ import { registerContainerTools } from "./container-tools.ts";
 import { registerInitTools } from "./init.ts";
 import { flush } from "./mutagen.ts";
 import { field, formatReport, lineValue, tailValue } from "./report.ts";
+import { createRemoteBuildStatus } from "./status.ts";
 import type { EnvId, PreparedEnv } from "./types.ts";
 
 const theme = {
@@ -48,7 +49,7 @@ function collectTools(): Map<string, ToolDefinition> {
 		on() {},
 	} as unknown as ExtensionAPI;
 	registerContainerTools(pi, async () => env);
-	registerInitTools(pi, async () => env);
+	registerInitTools(pi, async () => env, createRemoteBuildStatus());
 	return tools;
 }
 
