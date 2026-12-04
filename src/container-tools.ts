@@ -21,6 +21,7 @@ import { tr } from "../omomp-shared/i18n.ts";
 import { registerInternalScheme } from "../omomp-shared/internal-url.ts";
 import { omompTool, verbatim } from "../omomp-shared/tool-entry.ts";
 import { containerRunning, execTransport } from "./komodo.ts";
+import { sessionHooks, toolLabel } from "./render.ts";
 import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
 
@@ -402,9 +403,10 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		name: "container_exec",
 		loadMode: "essential" as const,
 		defaultInactive: true,
-		label: tr("Container exec", "容器执行"),
+		label: toolLabel("container_exec"),
 		description: TOOL_DESCRIPTIONS.container_exec,
 		parameters: execSchema,
+		...sessionHooks("container_exec"),
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = execSchema.parse(rawParams);
 			const env = await ensureEnv(ctx.cwd);
@@ -440,9 +442,10 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		name: "container_write_stdin",
 		loadMode: "essential" as const,
 		defaultInactive: true,
-		label: tr("Container stdin", "容器标准输入"),
+		label: toolLabel("container_write_stdin"),
 		description: TOOL_DESCRIPTIONS.container_write_stdin,
 		parameters: writeSchema,
+		...sessionHooks("container_write_stdin"),
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = writeSchema.parse(rawParams);
 			const bytes = resolveWriteBytes(params);
