@@ -13,6 +13,7 @@ import { loadHost } from "./host.ts";
 import { registerInitTools } from "./init.ts";
 import { findSession, flush } from "./mutagen.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
+import { createRemoteBuildStatus } from "./status.ts";
 import type { EnvState, PreparedEnv, RemoteBuildConfig } from "./types.ts";
 
 const WORKTREE_COMMAND = /^\/(?:wt|worktree)(?:\s|$)/;
@@ -95,7 +96,8 @@ export default function remoteBuild(pi: ExtensionAPI) {
 	};
 
 	registerContainerTools(pi, ensureEnv);
-	registerInitTools(pi, ensureEnv);
+	const status = createRemoteBuildStatus();
+	registerInitTools(pi, ensureEnv, status);
 
 	let baseline: ReadonlySet<string> = new Set();
 	let reconciledCwd: string | undefined;
@@ -167,7 +169,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 			async (moved) => {
 				if (source === undefined) return;
 				const root = await worktreeRoot(moved);
-				ctx.ui.setStatus("remote-build", `${tr("remote-build: preparing ", "remote-build：正在准备 ")}${root}`);
+				const preparing = status.begin(ctx.ui, `${tr("remote-build: preparing ", "remote-build：正在准备 ")}${root}`);
 				try {
 					const env = await begin(root, source.config);
 					ctx.ui.notify(`${tr("remote-build: ready ", "remote-build：已就绪 ")}${env.container} <- ${root}`, "info");
@@ -177,7 +179,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 						"error",
 					);
 				} finally {
-					ctx.ui.setStatus("remote-build", undefined);
+					preparing.end();
 				}
 			},
 			(error: unknown) => {
