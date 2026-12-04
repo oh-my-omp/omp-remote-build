@@ -19,6 +19,7 @@ import {
 	stageBases,
 } from "./project.ts";
 import { readRemoteFile, removeRemoteDir, writeRemoteFile } from "./remote-files.ts";
+import type { RemoteBuildStatus } from "./status.ts";
 import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv, RemoteBuildConfig } from "./types.ts";
 
@@ -204,13 +205,14 @@ async function initEnvironment(
 	prepared: PreparedEnv,
 	mode: InitMode,
 	signal: AbortSignal | undefined,
+	status: RemoteBuildStatus,
 ): Promise<string> {
 	const { host } = prepared;
 	const report: Report = { worktree: { kind: "line", value: prepared.root } };
-	const phase = (name: string, nameZh: string) =>
-		ctx.ui.setStatus("remote-build", tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`));
+	const phaseText = (name: string, nameZh: string) => tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`);
+	const initializing = status.begin(ctx.ui, phaseText("sync", "同步"));
+	const phase = (name: string, nameZh: string) => initializing.update(phaseText(name, nameZh));
 	try {
-		phase("sync", "同步");
 		await flush(host, prepared.mutagenSession);
 		const mainRoot = await mainCheckout(prepared.root);
 		const pid = projectIdFor(mainRoot);
@@ -293,11 +295,11 @@ async function initEnvironment(
 	} catch (error) {
 		throw new Error(renderReport("failed", report, error instanceof Error ? error.message : String(error)));
 	} finally {
-		ctx.ui.setStatus("remote-build", undefined);
+		initializing.end();
 	}
 }
 
-export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>): void {
+export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>, status: RemoteBuildStatus): void {
 	const initTool = {
 		name: "remote_env_init",
 		loadMode: "essential" as const,
@@ -311,7 +313,7 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 				throw new Error("remote_env_init is not available to the preparer; use remote_env_build_image");
 			}
 			const mode: InitMode = params.rebuild === "image" ? "rebuild-image" : params.rebuild === "prepare" ? "reprepare" : "reuse";
-			const report = await initEnvironment(pi, ctx, await ensureEnv(ctx.cwd), mode, signal);
+			const report = await initEnvironment(pi, ctx, await ensureEnv(ctx.cwd), mode, signal, status);
 			return { content: [{ type: "text", text: report }], details: { report } };
 		},
 	} satisfies ToolDefinition<typeof initSchema>;
