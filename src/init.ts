@@ -31,6 +31,7 @@ import {
 	type ReportValue,
 	tailValue,
 } from "./report.ts";
+import type { RemoteBuildStatus } from "./status.ts";
 import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv, RemoteBuildConfig } from "./types.ts";
 
@@ -205,13 +206,14 @@ async function initEnvironment(
 	prepared: PreparedEnv,
 	mode: InitMode,
 	signal: AbortSignal | undefined,
+	status: RemoteBuildStatus,
 ): Promise<Report> {
 	const { host } = prepared;
 	const report: InitFields = { worktree: lineValue(prepared.root) };
-	const phase = (name: string, nameZh: string) =>
-		ctx.ui.setStatus("remote-build", tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`));
+	const phaseText = (name: string, nameZh: string) => tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`);
+	const initializing = status.begin(ctx.ui, phaseText("sync", "同步"));
+	const phase = (name: string, nameZh: string) => initializing.update(phaseText(name, nameZh));
 	try {
-		phase("sync", "同步");
 		await flush(host, prepared.mutagenSession);
 		const mainRoot = await mainCheckout(prepared.root);
 		const pid = projectIdFor(mainRoot);
@@ -289,11 +291,11 @@ async function initEnvironment(
 	} catch (error) {
 		throw new ReportFailure(initReport("failed", report, error instanceof Error ? error.message : String(error)));
 	} finally {
-		ctx.ui.setStatus("remote-build", undefined);
+		initializing.end();
 	}
 }
 
-export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>): void {
+export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>, status: RemoteBuildStatus): void {
 	const initTool = {
 		name: "remote_env_init",
 		loadMode: "essential" as const,
@@ -309,7 +311,7 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 			}
 			const mode: InitMode = params.rebuild === "image" ? "rebuild-image" : params.rebuild === "prepare" ? "reprepare" : "reuse";
 			const env = await ensureEnv(ctx.cwd);
-			return reported(() => initEnvironment(pi, ctx, env, mode, signal), signal);
+			return reported(() => initEnvironment(pi, ctx, env, mode, signal, status), signal);
 		},
 	} satisfies ToolDefinition<typeof initSchema, ReportDetails>;
 	pi.registerTool(omompTool(initTool));

@@ -5,6 +5,7 @@ import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { registerInitTools } from "./init.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
+import { createRemoteBuildStatus } from "./status.ts";
 import type { PreparedEnv } from "./types.ts";
 
 const ENSURE_ENV_SENTINEL = "ensureEnv-reached-sentinel";
@@ -21,7 +22,7 @@ function collectTools(): Map<string, ToolDefinition> {
 		throw new Error(ENSURE_ENV_SENTINEL);
 	};
 	registerContainerTools(pi, ensureEnv);
-	registerInitTools(pi, ensureEnv);
+	registerInitTools(pi, ensureEnv, createRemoteBuildStatus());
 	return tools;
 }
 
