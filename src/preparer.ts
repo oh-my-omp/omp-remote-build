@@ -3,6 +3,7 @@ import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { tr } from "../omomp-shared/i18n.ts";
 import { BASE_IMAGE } from "./project.ts";
+import { field, lineValue, type Report } from "./report.ts";
 import type { PreparedEnv } from "./types.ts";
 
 export const PREPARER_AGENT_NAME = "remote-env-preparer";
@@ -23,17 +24,16 @@ export type PreparerReport = z.infer<typeof reportSchema>;
 
 const PREPARER_OUTPUT_SCHEMA = reportSchema.toJsonSchema();
 
-export function renderPreparerReport(report: PreparerReport): string {
-	const verified = report.verified.length === 0 ? ["verified: none"] : ["verified:", ...report.verified.map((line) => `- ${line}`)];
+export function preparerReportFields(report: PreparerReport): Report {
 	return [
-		`result: ${report.result}`,
-		`toolchain: ${report.toolchain}`,
-		`packages: ${report.packages}`,
-		`bootstrap: ${report.bootstrap}`,
-		...verified,
-		`how_to: ${report.how_to}`,
-		`caveats: ${report.caveats}`,
-	].join("\n");
+		field("result", lineValue(report.result)),
+		field("toolchain", lineValue(report.toolchain)),
+		field("packages", lineValue(report.packages)),
+		field("bootstrap", lineValue(report.bootstrap)),
+		field("verified", { kind: "list", items: report.verified }),
+		field("how_to", lineValue(report.how_to)),
+		field("caveats", lineValue(report.caveats)),
+	];
 }
 
 const PREPARER_PROMPT = `You prepare a reusable build/test environment image for one software project. The project's files are on the local disk; inspect them with read, grep and glob and never modify them. They are mirrored one-way into a remote Docker container and mounted at its working directory. Run commands in that container with container_exec and container_write_stdin.
