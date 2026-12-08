@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
 ### Changed
 
 - Remote environment tool cards (`remote_env_init`, `remote_env_build_image`, `container_exec`, `container_write_stdin`) now render through host native nodes, container PTY sessions register as host jobs, and the status bar uses a single status writer
