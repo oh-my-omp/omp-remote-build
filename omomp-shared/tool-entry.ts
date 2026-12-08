@@ -208,6 +208,10 @@ function normalizeField(node: IR, value: unknown, path: string, refusals: Elemen
 	if (Array.isArray(value)) {
 		const arrayNode = structuralArrayNode(node);
 		if (arrayNode === undefined) return { empty: false, value, changed: false };
+		const elementField = classifyField(arrayNode.el, false, 0);
+		if (elementField.kind === "string" && value.every((item) => typeof item === "string" && isEmptyValue(item, elementField))) {
+			return { empty: true };
+		}
 		let changed = false;
 		const elements: unknown[] = [];
 		for (let index = 0; index < value.length; index++) {
