@@ -4,6 +4,10 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 
 export type Delta = { readonly kind: "none" } | { readonly kind: "text"; readonly body: string };
 
+export type DeltaContext = Pick<ExtensionContext, "sessionManager" | "model">;
+
+export const SHARED_CARRIER_TYPE = "omomp.shared.compact-handoff";
+
 type HostMessage = Exclude<NonNullable<BeforeAgentStartEventResult["message"]>, string>;
 
 type DeltaMessage = Required<Pick<HostMessage, "customType" | "display" | "attribution">> & {
@@ -13,8 +17,8 @@ type DeltaMessage = Required<Pick<HostMessage, "customType" | "display" | "attri
 type CarrierContent = Extract<AgentMessage, { role: "custom" | "developer" }>["content"];
 
 export interface DeltaStream {
-	atPrompt(ctx: ExtensionContext, delta: Delta): { message: DeltaMessage } | undefined;
-	afterTools(ctx: ExtensionContext, delta: Delta): { additionalContext: string } | undefined;
+	atPrompt(ctx: DeltaContext, delta: Delta): { message: DeltaMessage } | undefined;
+	afterTools(ctx: DeltaContext, delta: Delta): { additionalContext: string } | undefined;
 	turnStarted(): void;
 }
 
@@ -68,7 +72,9 @@ function lastBlockInContent(source: string, content: CarrierContent): Effective 
 
 function carrierBlock(message: AgentMessage, source: string): Effective | undefined {
 	if (message.role === "custom") {
-		return message.customType === source ? lastBlockInContent(source, message.content) : undefined;
+		return message.customType === source || message.customType === SHARED_CARRIER_TYPE
+			? lastBlockInContent(source, message.content)
+			: undefined;
 	}
 	if (message.role === "developer") {
 		return message.attribution === "agent" ? lastBlockInContent(source, message.content) : undefined;
@@ -77,7 +83,7 @@ function carrierBlock(message: AgentMessage, source: string): Effective | undefi
 }
 
 /** The source's last block among the messages omp builds for the session's current model. */
-function inContext(ctx: ExtensionContext, source: string): Effective {
+function inContext(ctx: DeltaContext, source: string): Effective {
 	const sessions = ctx.sessionManager;
 	const { messages } = buildSessionContext(sessions.getEntries(), sessions.getLeafId(), undefined, { model: ctx.model });
 	let effective: Effective = { kind: "absent" };
