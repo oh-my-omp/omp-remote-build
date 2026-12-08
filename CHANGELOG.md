@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the shared copy of `context-delta.ts` to oh-my-omp/shared@4fdd5fc.
+
 ## [0.3.1] - 2026-12-08
 
 ### Changed
