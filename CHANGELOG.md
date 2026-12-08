@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Remote environment tool cards (`remote_env_init`, `remote_env_build_image`, `container_exec`, `container_write_stdin`) now render through host native nodes, container PTY sessions register as host jobs, and the status bar uses a single status writer
 - Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@f01c91d.
 
 ## [0.3.0] - 2026-11-28
