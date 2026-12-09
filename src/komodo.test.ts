@@ -3,8 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RemoteBuildError } from "./diagnostics.ts";
-import { execTransport, komodoReachable } from "./komodo.ts";
-import type { HostConfig } from "./types.ts";
+import { ensureContainer, execTransport, komodoReachable } from "./komodo.ts";
+import type { ContainerSpec, HostConfig } from "./types.ts";
 
 const BAO_PATH = "kv/test/creds";
 const ENDPOINT = "core-probe";
@@ -102,6 +102,48 @@ function serve(): { readonly url: string; readonly seen: SeenRequest[]; stop(): 
 	};
 }
 
+function serveDeployment(spec: ContainerSpec): { readonly url: string; readonly types: unknown[]; stop(): void } {
+	const types: unknown[] = [];
+	const responses: Readonly<Record<string, unknown>> = {
+		GetServer: { _id: { $oid: "server-oid-1" } },
+		ListFullDeployments: [
+			{
+				_id: { $oid: "507f1f77bcf86cd799439011" },
+				name: spec.name,
+				config: {
+					server_id: "server-oid-1",
+					swarm_id: "",
+					image: { type: "Image", params: { image: spec.image } },
+					command: "sleep infinity",
+					volumes: "",
+					environment: "",
+					extra_args: [],
+					restart: "unless-stopped",
+					skip_secret_interp: true,
+				},
+			},
+		],
+		Deploy: { _id: { $oid: "507f191e810c19729de860ea" }, status: "Complete", success: true },
+		GetDeploymentContainer: { state: "running" },
+	};
+	const server = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			const body = (await request.json()) as { type?: unknown };
+			types.push(body.type);
+			const response = typeof body.type === "string" ? responses[body.type] : undefined;
+			return response === undefined ? Response.json({ error: "unexpected" }, { status: 500 }) : Response.json(response);
+		},
+	});
+	return {
+		url: server.url.origin,
+		types,
+		stop: () => {
+			server.stop(true);
+		},
+	};
+}
+
 async function rejection(call: Promise<unknown>): Promise<RemoteBuildError> {
 	try {
 		await call;
@@ -143,6 +185,50 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 			KOMODO_CLI_SECRET: "S-test",
 		});
 		expect(stub.seen).toHaveLength(1);
+	} finally {
+		stub.stop();
+	}
+});
+
+test("the first container exec after a redeploy replaces the km terminal, later ones reuse it", async () => {
+	const spec: ContainerSpec = { name: "rb-recreated", image: "img:test", workdir: null, mounts: [], env: {} };
+	const stub = serveDeployment(spec);
+	const f = fixture(stub.url);
+	try {
+		await ensureContainer(f.host, spec, "redeploy");
+		expect(stub.types).toContain("Deploy");
+
+		expect((await execTransport(f.host, "rb-untouched", "bash")).argv).toEqual([
+			"km",
+			"exec",
+			"--server",
+			"stub-server",
+			"rb-untouched",
+			"bash",
+		]);
+		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual([
+			"km",
+			"exec",
+			"--server",
+			"stub-server",
+			"--recreate",
+			spec.name,
+			"bash",
+		]);
+		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
+	} finally {
+		stub.stop();
+	}
+});
+
+test("ensure on a running unchanged container keeps the existing km terminal", async () => {
+	const spec: ContainerSpec = { name: "rb-kept", image: "img:test", workdir: null, mounts: [], env: {} };
+	const stub = serveDeployment(spec);
+	const f = fixture(stub.url);
+	try {
+		await ensureContainer(f.host, spec, "ensure");
+		expect(stub.types).not.toContain("Deploy");
+		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
 	} finally {
 		stub.stop();
 	}
