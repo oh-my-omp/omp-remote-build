@@ -124,7 +124,8 @@ export function createDeltaStream(source: string): DeltaStream {
 			return { message: { customType: source, content: text, display: false, attribution: "agent" } };
 		},
 		afterTools(ctx, delta) {
-			const text = nextText(source, batch ?? inContext(ctx, source), delta);
+			batch ??= inContext(ctx, source);
+			const text = nextText(source, batch, delta);
 			if (text === undefined) return undefined;
 			batch = delta.kind === "text" ? { kind: "text", body: delta.body } : { kind: "retracted" };
 			return { additionalContext: text };
