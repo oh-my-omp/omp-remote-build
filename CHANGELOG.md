@@ -4,11 +4,13 @@
 
 ### Changed
 
+- Changed the container PTY settled screen to collect the current session output instead of returning a pending snapshot
 - Updated the shared copy of `context-delta.ts` to oh-my-omp/shared@488ca92.
 
 ### Fixed
 
 - The first `container_exec` after `remote_env_init` or `remote_env_build_image` recreates the container now opens a shell instead of failing with `No terminal for Container … at bash`
+- A container session that ends now reports its final screen as the job result with omp-actual-terminal releases whose terminal runs on libghostty-vt, instead of failing because the session has no `settledSnapshot`
 
 ## [0.3.2] - 2026-12-08
 

@@ -420,7 +420,8 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 					if (spawned !== undefined) void endSession(spawned, "graceful").catch(() => undefined);
 				},
 				screen: () => spawned?.liveSnapshot(),
-				settledScreen: () => spawned?.settledSnapshot() ?? Promise.resolve(undefined),
+				settledScreen: async () =>
+					spawned === undefined ? undefined : { text: observed(await spawned.collect({ deadlineMs: Date.now() })).text },
 			});
 		} catch (error) {
 			throw new Error(`Could not open container PTY: ${error instanceof Error ? error.message : String(error)}`);
