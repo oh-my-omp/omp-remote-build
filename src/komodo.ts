@@ -82,6 +82,8 @@ type ContainerProcess =
 	| { readonly kind: "service" }
 	| { readonly kind: "once"; readonly entrypoint: string | null; readonly argv: readonly string[] };
 
+const recreatedContainers = new Set<string>();
+
 function record(value: unknown, field: string): Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
 		throw new RemoteBuildError({ kind: "komodo-shape", field, expected: "object" });
@@ -427,6 +429,7 @@ export async function ensureContainer(host: HostConfig, spec: ContainerSpec, mod
 	const { deployment, fresh } = await upsertDeployment(endpoint, host, spec, { kind: "service" });
 	if (mode === "ensure" && !fresh && (await containerState(endpoint, deployment.id)) === "running") return;
 	await deploy(endpoint, deployment.id);
+	recreatedContainers.add(spec.name);
 	await waitRunning(endpoint, deployment.id);
 }
 
@@ -541,8 +544,9 @@ export async function execTransport(
 	shell: string,
 ): Promise<{ readonly argv: string[]; readonly env: Readonly<Record<string, string>> }> {
 	const endpoint = await loadEndpoint(host);
+	const terminal = recreatedContainers.delete(container) ? ["--recreate"] : [];
 	return {
-		argv: [host.bin.km, "exec", "--server", host.komodo.server, container, shell],
+		argv: [host.bin.km, "exec", "--server", host.komodo.server, ...terminal, container, shell],
 		env: { KOMODO_CLI_HOST: endpoint.host, KOMODO_CLI_KEY: endpoint.key, KOMODO_CLI_SECRET: endpoint.secret },
 	};
 }
