@@ -1,0 +1,280 @@
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAgentIdentity, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { CONFIG_PATH } from "./config.ts";
+import remoteBuild from "./index.ts";
+import { PREPARER_AGENT_NAME } from "./preparer.ts";
+
+const TURNS = 24;
+const OWN_TOOLS = ["container_exec", "container_write_stdin", "remote_env_init"];
+const BUILTINS = ["read", "edit"];
+
+const root = mkdtempSync(join(tmpdir(), "rb-hooks-"));
+
+function git(cwd: string, ...args: string[]): void {
+	const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "ignore", stderr: "pipe" });
+	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+}
+
+function repo(path: string): string {
+	mkdirSync(path, { recursive: true });
+	git(path, "init", "-q", "-b", "main");
+	writeFileSync(join(path, "README.md"), "fixture\n");
+	git(path, "add", ".");
+	git(path, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init");
+	return path;
+}
+
+function optIn(path: string): string {
+	mkdirSync(join(path, ".omp"), { recursive: true });
+	writeFileSync(join(path, CONFIG_PATH), JSON.stringify({ workdir: "/workspace", shell: "bash" }));
+	return path;
+}
+
+const main = optIn(repo(join(root, "main")));
+const worktree = join(root, "worktree");
+git(main, "worktree", "add", "-q", "-b", "wt", worktree);
+optIn(worktree);
+const nested = optIn(repo(join(main, "nested")));
+const plain = join(root, "plain");
+mkdirSync(plain);
+const deadGitfile = optIn(join(root, "dead-gitfile"));
+writeFileSync(join(deadGitfile, ".git"), `gitdir: ${join(root, "vanished")}\n`);
+const linked = join(root, "linked");
+symlinkSync(main, linked, "dir");
+
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+
+interface Plugin {
+	readonly handlers: Map<string, Handler>;
+	readonly writes: string[][];
+	active: string[];
+}
+
+function loadPlugin(): Plugin {
+	const plugin: Plugin = { handlers: new Map(), writes: [], active: [...BUILTINS] };
+	const tools: string[] = [];
+	const allTools = (): { name: string; sourceInfo: { source: string } }[] => [
+		...BUILTINS.map((name) => ({ name, sourceInfo: { source: "builtin" } })),
+		...tools.map((name) => ({ name, sourceInfo: { source: "extension" } })),
+	];
+	const pi = {
+		on: (event: string, handler: Handler) => {
+			plugin.handlers.set(event, handler);
+		},
+		registerTool: (tool: { name: string }) => {
+			tools.push(tool.name);
+		},
+		getActiveTools: () => [...plugin.active],
+		setActiveTools: async (names: string[]) => {
+			plugin.writes.push([...names]);
+			plugin.active = [...names];
+		},
+		getAllTools: allTools,
+	};
+	remoteBuild(pi as unknown as ExtensionAPI);
+	return plugin;
+}
+
+interface Harness {
+	readonly ctx: ExtensionContext;
+	readonly notices: string[];
+}
+
+type Spawned = "main" | "plain subagent" | "isolated subagent";
+
+function context(cwd: string, name = "main", spawned: Spawned = "main"): Harness {
+	const notices: string[] = [];
+	const agent: ExtensionAgentIdentity =
+		spawned === "main" ? { kind: "main", id: "Main", name, depth: 0 } : { kind: "sub", id: "0-Task", name, depth: 1, parentId: "Main" };
+	const sessionManager = SessionManager.inMemory(cwd);
+	if (spawned !== "main")
+		sessionManager.appendSessionInit({ systemPrompt: [], task: "t", tools: [], isolated: spawned === "isolated subagent" });
+	const ctx = {
+		cwd,
+		sessionManager,
+		agent,
+		model: undefined,
+		ui: {
+			notify: (message: string, level = "info") => {
+				notices.push(`${level}: ${message}`);
+			},
+			setStatus: () => {},
+		},
+	};
+	return { ctx: ctx as unknown as ExtensionContext, notices };
+}
+
+async function fire(plugin: Plugin, event: string, payload: unknown, harness: Harness): Promise<unknown> {
+	const handler = plugin.handlers.get(event);
+	if (handler === undefined) throw new Error(`no ${event} handler`);
+	return handler(payload, harness.ctx);
+}
+
+const ownActive = (plugin: Plugin): string[] => plugin.active.filter((name) => !BUILTINS.includes(name));
+
+function reminderOf(result: unknown): string {
+	if (
+		typeof result === "object" &&
+		result !== null &&
+		"message" in result &&
+		typeof result.message === "object" &&
+		result.message !== null &&
+		"content" in result.message &&
+		typeof result.message.content === "string"
+	) {
+		return result.message.content;
+	}
+	throw new Error(`before_agent_start returned no reminder: ${JSON.stringify(result)}`);
+}
+
+const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+
+beforeEach(() => {
+	InternalUrlRouter.resetForTests();
+});
+
+afterEach(() => {
+	InternalUrlRouter.resetForTests();
+	if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+	else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+});
+
+afterAll(() => {
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("per-turn tool reconciliation judges every directory from the filesystem without starting a process", async () => {
+	const plugin = loadPlugin();
+	const harnesses = [main, worktree, plain, nested].map((cwd) => context(cwd));
+	const spawns = spyOn(Bun, "spawn");
+	try {
+		for (let turn = 0; turn < TURNS; turn++) {
+			for (const harness of harnesses) await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, harness);
+		}
+		expect(spawns.mock.calls).toEqual([]);
+
+		process.env.GIT_CEILING_DIRECTORIES = root;
+		await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, harnesses[0]!);
+		expect(spawns.mock.calls.map(([argv]) => (Array.isArray(argv) ? argv[0] : undefined))).toEqual(["git"]);
+	} finally {
+		spawns.mockRestore();
+	}
+	expect(harnesses.flatMap((harness) => harness.notices)).toEqual([]);
+});
+
+test("a session in a remote-build checkout enables the container tools and the init or build tool its agent uses, elsewhere none", async () => {
+	const verdicts: [string, string[]][] = [];
+	for (const [label, cwd, agent] of [
+		["main checkout", main, "main"],
+		["worktree", worktree, "main"],
+		["nested repository", nested, "main"],
+		["symlinked checkout", linked, "main"],
+		["preparer agent", worktree, PREPARER_AGENT_NAME],
+		["plain directory", plain, "main"],
+		["dead gitfile", deadGitfile, "main"],
+	] as const) {
+		const plugin = loadPlugin();
+		const harness = context(cwd, agent);
+		await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, harness);
+		expect(harness.notices).toEqual([]);
+		verdicts.push([label, ownActive(plugin)]);
+	}
+	expect(verdicts).toEqual([
+		["main checkout", OWN_TOOLS],
+		["worktree", OWN_TOOLS],
+		["nested repository", OWN_TOOLS],
+		["symlinked checkout", OWN_TOOLS],
+		["preparer agent", ["container_exec", "container_write_stdin", "remote_env_build_image"]],
+		["plain directory", []],
+		["dead gitfile", []],
+	]);
+});
+
+async function withoutHostConfig(body: (hostConfig: string) => Promise<void>): Promise<void> {
+	const restoreDirs = __saveDirsForTests();
+	const agentDir = mkdtempSync(join(tmpdir(), "rb-hooks-agent-"));
+	setAgentDir(agentDir);
+	try {
+		await body(join(agentDir, "remote-build.json"));
+	} finally {
+		restoreDirs();
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+}
+
+test("/worktree inside a project is refused with an error when the build host check fails", async () => {
+	await withoutHostConfig(async (hostConfig) => {
+		const plugin = loadPlugin();
+		const harness = context(main);
+		const refused = await fire(plugin, "input", { type: "input", text: "/worktree feature", source: "interactive" }, harness);
+		expect(refused).toEqual({ handled: true });
+		expect(harness.notices).toEqual([expect.stringMatching(/^error: /)]);
+		expect(harness.notices[0]).toContain(hostConfig);
+	});
+});
+
+test("an isolated subagent starts preparing its worktree at session start, a plain subagent and a main session do not", async () => {
+	await withoutHostConfig(async (hostConfig) => {
+		const outcomes: [Spawned, unknown][] = [];
+		for (const [spawned, cwd] of [
+			["isolated subagent", worktree],
+			["plain subagent", main],
+			["main", main],
+		] as const) {
+			const plugin = loadPlugin();
+			const harness = context(cwd, "task", spawned);
+			await fire(plugin, "session_start", { type: "session_start" }, harness);
+			outcomes.push([
+				spawned,
+				await fire(plugin, "tool_call", { type: "tool_call", toolName: "read", toolCallId: "t1", input: {} }, harness),
+			]);
+			expect(harness.notices).toEqual([]);
+		}
+		expect(outcomes).toEqual([
+			["isolated subagent", { block: true, reason: expect.stringContaining(hostConfig) }],
+			["plain subagent", undefined],
+			["main", undefined],
+		]);
+	});
+});
+
+test("leaving the project keeps the active set, announces the unavailable tools and refuses their calls until the session returns", async () => {
+	const plugin = loadPlugin();
+	await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, context(worktree));
+	expect(plugin.writes).toEqual([[...BUILTINS, ...OWN_TOOLS]]);
+
+	const outside = context(plain);
+	const announced = await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, outside);
+	const reminder = reminderOf(announced);
+	expect(reminder).toStartWith('<system-reminder source="omp-remote-build/tools">');
+	expect(reminder).toContain(`unavailable: ${OWN_TOOLS.join(", ")}`);
+	expect(reminder).toContain(plain);
+	expect(announced).toMatchObject({ message: { customType: "omp-remote-build/tools", display: false } });
+	expect(
+		await fire(plugin, "tool_call", { type: "tool_call", toolName: "container_exec", toolCallId: "t1", input: {} }, outside),
+	).toMatchObject({
+		block: true,
+		reason: expect.stringContaining(plain),
+	});
+	expect(await fire(plugin, "tool_call", { type: "tool_call", toolName: "read", toolCallId: "t2", input: {} }, outside)).toBeUndefined();
+
+	const back = context(worktree);
+	expect(await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, back)).toBeUndefined();
+	expect(
+		await fire(plugin, "tool_call", { type: "tool_call", toolName: "container_exec", toolCallId: "t3", input: {} }, back),
+	).toBeUndefined();
+	expect(plugin.writes).toHaveLength(1);
+
+	await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, context(worktree, PREPARER_AGENT_NAME));
+	expect(plugin.writes).toEqual([
+		[...BUILTINS, ...OWN_TOOLS],
+		[...BUILTINS, "container_exec", "container_write_stdin", "remote_env_build_image", "remote_env_init"],
+	]);
+	expect([outside, back].flatMap((harness) => harness.notices)).toEqual([]);
+});
