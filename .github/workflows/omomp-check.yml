@@ -4,18 +4,24 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: "0 18 * * *"
   workflow_dispatch:
     inputs:
+      upgrade_host:
+        description: Upgrade every @oh-my-pi package to its newest release before checking.
+        type: boolean
+        default: false
       report_issue:
-        description: Maintain this repository's tracking issue as the daily run does.
+        description: Maintain this repository's tracking issue.
         type: boolean
         default: false
 
 permissions:
   contents: read
   issues: write
+
+concurrency:
+  group: omomp-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -28,25 +34,12 @@ jobs:
       - uses: actions/checkout@main
         with:
           path: repository
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Pick the oh-my-omp/shared branch
-        id: shared
-        env:
-          BRANCH: ${{ github.base_ref || github.ref_name }}
-        run: |
-          ref=main
-          if [ -n "$BRANCH" ] && git ls-remote --exit-code --heads https://github.com/oh-my-omp/shared "refs/heads/$BRANCH" >/dev/null; then
-            ref="$BRANCH"
-          fi
-          echo "oh-my-omp/shared@$ref"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@main
         with:
           repository: oh-my-omp/shared
-          ref: ${{ steps.shared.outputs.ref }}
+          ref: main
           path: omomp-shared
           persist-credentials: false
 
@@ -56,62 +49,15 @@ jobs:
 
       - name: Install the checker (frozen bun.lock)
         working-directory: omomp-shared
-        run: |
-          mkdir -p "$RUNNER_TEMP/omomp-check"
-          bun install --frozen-lockfile
-
-      - name: Dependency convention
-        id: deps
-        run: bun omomp-shared/deps.ts check repository 2>&1 | tee "$RUNNER_TEMP/omomp-check/deps.log"
-
-      - name: Install dependencies (frozen bun.lock)
-        id: install
-        working-directory: repository
-        run: bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/omomp-check/install.log"
-
-      - name: Upgrade @oh-my-pi packages to their newest release
-        id: update
-        working-directory: repository
-        run: |
-          {
-            hosts="$(bun ../omomp-shared/deps.ts host .)"
-            if [ -n "$hosts" ]; then
-              bun update $hosts
-            fi
-          } 2>&1 | tee "$RUNNER_TEMP/omomp-check/update.log"
+        run: bun install --frozen-lockfile
 
       - name: Check
-        id: check
-        working-directory: repository
-        run: bun run check 2>&1 | tee "$RUNNER_TEMP/omomp-check/check.log"
-
-      - name: Test
-        id: test
-        working-directory: repository
-        run: bun run test 2>&1 | tee "$RUNNER_TEMP/omomp-check/test.log"
-
-      - name: Gate
-        id: gate
-        run: bun omomp-shared/deps.ts gate repository --summary "$RUNNER_TEMP/omomp-check/gate.json" 2>&1 | tee "$RUNNER_TEMP/omomp-check/gate.log"
-
-      - name: Compare shared copies
-        id: verify
-        run: bun omomp-shared/verify.ts repository 2>&1 | tee "$RUNNER_TEMP/omomp-check/verify.log"
-
-      - name: Summarize (no issue writing)
-        if: always() && !cancelled() && !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.report_issue == true))
         env:
-          OMOMP_STEPS: ${{ toJSON(steps) }}
-        run: >-
-          bun omomp-shared/report.ts --root repository --logs "$RUNNER_TEMP/omomp-check"
-          --summary "$RUNNER_TEMP/omomp-check/gate.json" --scope repo --job-status ${{ job.status }}
-
-      - name: Report to this repository's tracking issue
-        if: always() && !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.report_issue == true))
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OMOMP_STEPS: ${{ toJSON(steps) }}
-        run: >-
-          bun omomp-shared/report.ts --root repository --logs "$RUNNER_TEMP/omomp-check"
-          --summary "$RUNNER_TEMP/omomp-check/gate.json" --scope repo --job-status ${{ job.status }}
-          --issue-repo ${{ github.repository }}
+          GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.report_issue && github.token || '' }}
+          UPGRADE_HOST: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_host }}
+          REPORT_ISSUE: ${{ github.event_name == 'workflow_dispatch' && inputs.report_issue }}
+        run: |
+          args=(--root repository --logs "$RUNNER_TEMP/omomp-check" --scope repo)
+          if [ "$UPGRADE_HOST" = "true" ]; then args+=(--upgrade-host); fi
+          if [ "$REPORT_ISSUE" = "true" ]; then args+=(--report-issue); fi
+          bun omomp-shared/check.ts "${args[@]}"
