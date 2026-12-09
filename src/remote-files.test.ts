@@ -1,19 +1,28 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flush } from "./mutagen.ts";
+import { shQuote } from "./remote-files.ts";
 import { run } from "./run.ts";
 import type { HostConfig } from "./types.ts";
+
+type DescriptorRecord = {
+	readonly label: string;
+	readonly kind: "file" | "device" | "stream";
+	readonly dev: string;
+	readonly ino: string;
+};
 
 const dir = mkdtempSync(join(tmpdir(), "rb-remote-files-"));
 const bin = join(dir, "bin");
 const remote = join(dir, "remote");
 const descriptorLog = join(dir, "descriptors.log");
+const probe = join(bin, "probe.mjs");
 const LOAD = 256 * 1024;
 
-const CLASSIFY = (stream: string, label: string) =>
-	`if [ -f /dev/${stream} ]; then k=file; elif [ -c /dev/${stream} ]; then k=device; else k=stream; fi; echo "${label} $k" >> '${descriptorLog}'`;
+const CLASSIFY = (fd: number, label: string) =>
+	`${shQuote(process.execPath)} ${shQuote(probe)} ${fd} ${shQuote(label)} ${shQuote(descriptorLog)}`;
 
 function script(name: string, body: string): string {
 	const path = join(bin, name);
@@ -23,8 +32,18 @@ function script(name: string, body: string): string {
 }
 
 mkdirSync(bin, { recursive: true });
-script("ssh", `${CLASSIFY("stdin", "ssh stdin")}\nwhile [ "$1" = "-o" ]; do shift 2; done\nshift\nexec sh -c "$*"`);
-const mutagen = script("mutagen", `${CLASSIFY("stdout", "mutagen stdout")}\nhead -c ${LOAD} /dev/zero`);
+writeFileSync(
+	probe,
+	[
+		`import { appendFileSync, fstatSync } from "node:fs";`,
+		`const [, , fd, label, log] = process.argv;`,
+		`const st = fstatSync(Number(fd), { bigint: true });`,
+		`const kind = st.isFile() ? "file" : st.isCharacterDevice() ? "device" : "stream";`,
+		`appendFileSync(log, JSON.stringify({ label, kind, dev: st.dev.toString(), ino: st.ino.toString() }) + "\\n");`,
+	].join("\n"),
+);
+script("ssh", `${CLASSIFY(0, "ssh stdin")}\nwhile [ "$1" = "-o" ]; do shift 2; done\nshift\nexec sh -c "$*"`);
+const mutagen = script("mutagen", `${CLASSIFY(1, "mutagen stdout")}\nhead -c ${LOAD} /dev/zero`);
 
 const host: HostConfig = {
 	ssh: "stub-host",
@@ -68,11 +87,12 @@ async function overSsh(op: SshOp): Promise<unknown> {
 	return JSON.parse(stdout);
 }
 
-function descriptors(): string[] {
+function descriptors(): DescriptorRecord[] {
 	if (!existsSync(descriptorLog)) return [];
 	return readFileSync(descriptorLog, "utf8")
 		.split("\n")
-		.filter((line) => line !== "");
+		.filter((line) => line !== "")
+		.map((line) => JSON.parse(line) as DescriptorRecord);
 }
 
 beforeEach(() => {
@@ -83,28 +103,35 @@ afterAll(() => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-test("a container file reaches the host byte for byte through ssh's stdin as a file descriptor, while buffered bytes go through a stream", async () => {
+test("a container file reaches the host byte for byte through ssh's stdin backed by the source file descriptor, while buffered bytes do not", async () => {
 	const source = join(dir, "source.bin");
 	const bytes = new Uint8Array(LOAD).map((_, index) => (index * 2654435761) >>> 24);
 	writeFileSync(source, bytes);
+	const sourceStat = statSync(source, { bigint: true });
+	const sourceIdentity = { dev: sourceStat.dev.toString(), ino: sourceStat.ino.toString() };
 	const target = join(remote, "env", "secrets", "big.bin");
 
 	expect(await overSsh(["write-file", target, source])).toEqual({ kind: "ok", value: null });
 	expect(new Uint8Array(readFileSync(target))).toEqual(bytes);
-	expect(descriptors()).toEqual(["ssh stdin file"]);
+	expect(descriptors()).toEqual([{ label: "ssh stdin", kind: "file", ...sourceIdentity }]);
 
 	rmSync(descriptorLog);
-	expect(await overSsh(["write-bytes", join(remote, "env", "buffered.bin"), source])).toEqual({ kind: "ok", value: null });
-	expect(descriptors()).toEqual(["ssh stdin stream"]);
+	const bufferedTarget = join(remote, "env", "buffered.bin");
+	expect(await overSsh(["write-bytes", bufferedTarget, source])).toEqual({ kind: "ok", value: null });
+	expect(new Uint8Array(readFileSync(bufferedTarget))).toEqual(bytes);
+	const buffered = descriptors();
+	expect(buffered).toHaveLength(1);
+	expect(buffered[0]?.label).toBe("ssh stdin");
+	expect({ dev: buffered[0]?.dev, ino: buffered[0]?.ino }).not.toEqual(sourceIdentity);
 });
 
 test("mutagen flush sends its stdout to a device the plugin never drains, while captured output is streamed", async () => {
 	await flush(host, "sync_stub");
-	expect(descriptors()).toEqual(["mutagen stdout device"]);
+	expect(descriptors().map(({ label, kind }) => `${label} ${kind}`)).toEqual(["mutagen stdout device"]);
 
 	rmSync(descriptorLog);
 	expect(await run([mutagen, "sync", "flush", "sync_stub"])).toHaveLength(LOAD);
-	expect(descriptors()).toEqual(["mutagen stdout stream"]);
+	expect(descriptors().map(({ label, kind }) => `${label} ${kind}`)).toEqual(["mutagen stdout stream"]);
 });
 
 test("a missing container file source rejects before ssh runs and creates no target", async () => {
