@@ -37,6 +37,7 @@
 	"peerDependencies": {
 		"@oh-my-pi/omptype": "*",
 		"@oh-my-pi/pi-agent-core": "*",
+		"@oh-my-pi/pi-ai": "*",
 		"@oh-my-pi/pi-coding-agent": "*",
 		"@oh-my-pi/pi-tui": "*",
 		"@oh-my-pi/pi-utils": "*",
@@ -48,13 +49,16 @@
 		}
 	},
 	"scripts": {
-		"check": "biome check . && tsc --noEmit",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"check": "bun run lint && bun run typecheck",
 		"test": "bun test"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "latest",
 		"@oh-my-pi/omptype": "latest",
 		"@oh-my-pi/pi-agent-core": "latest",
+		"@oh-my-pi/pi-ai": "latest",
 		"@oh-my-pi/pi-coding-agent": "latest",
 		"@oh-my-pi/pi-tui": "latest",
 		"@oh-my-pi/pi-utils": "latest",
