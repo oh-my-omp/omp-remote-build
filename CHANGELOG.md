@@ -6,6 +6,10 @@
 
 - Updated the shared copy of `context-delta.ts` to oh-my-omp/shared@488ca92.
 
+### Fixed
+
+- The first `container_exec` after `remote_env_init` or `remote_env_build_image` recreates the container now opens a shell instead of failing with `No terminal for Container … at bash`
+
 ## [0.3.2] - 2026-12-08
 
 ### Changed
