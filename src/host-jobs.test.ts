@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import * as sessionHandle from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as collect from "omp-actual-terminal/src/collect.ts";
 import * as longWait from "omp-actual-terminal/src/long-wait.ts";
 import * as outputSafety from "omp-actual-terminal/src/output-safety.ts";
@@ -74,14 +76,13 @@ afterEach(async () => {
 	await Promise.all(managers.splice(0).map((manager) => manager.dispose({ timeoutMs: 1_000 })));
 });
 
-type SessionManager = ExtensionContext["sessionManager"];
+type ContextSessionManager = ExtensionContext["sessionManager"];
 
-function sessionManager(): SessionManager {
-	// SAFETY: only its identity is compared, as omp compares a session's manager.
-	return {} as unknown as SessionManager;
+function sessionManager(): ContextSessionManager {
+	return SessionManager.inMemory(tmpdir());
 }
 
-function hostSession(manager: SessionManager, jobs: AsyncJobManager | undefined): AgentSessionHandle {
+function hostSession(manager: ContextSessionManager, jobs: AsyncJobManager | undefined): AgentSessionHandle {
 	// SAFETY: the registry stores the handle as is; the lookup reads only these two members of a local AgentSession.
 	return { sessionManager: manager, asyncJobManager: jobs } as unknown as AgentSessionHandle;
 }
@@ -92,8 +93,8 @@ function jobManager(): AsyncJobManager {
 	return created;
 }
 
-function context(agentId: string, manager: SessionManager): Pick<ExtensionContext, "agent" | "sessionManager"> {
-	return { agent: { kind: "sub", id: agentId, name: "task" } as ExtensionContext["agent"], sessionManager: manager };
+function context(agentId: string, manager: ContextSessionManager): Pick<ExtensionContext, "agent" | "sessionManager"> {
+	return { agent: { kind: "sub", id: agentId, name: "task", depth: 1 }, sessionManager: manager };
 }
 
 describe("host and omp-actual-terminal surface remote-build reaches past the extension API", () => {
