@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionTheme, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import type { AgentToolResult, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resolveChildren, setNativeRenderingForTest, type UiKind, type UiNode, type UiProps } from "@oh-my-pi/pi-tui";
+import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { registerInitTools } from "./init.ts";
 import { flush } from "./mutagen.ts";
@@ -9,9 +11,14 @@ import { field, formatReport, lineValue, tailValue } from "./report.ts";
 import { createRemoteBuildStatus } from "./status.ts";
 import type { EnvId, PreparedEnv } from "./types.ts";
 
-const theme = {
-	symbols: { symbol: (key: string) => (key === "status.success" ? "ok" : key === "status.error" ? "x" : "?") },
-} as unknown as ExtensionTheme;
+type RenderCall = NonNullable<ToolDefinition["renderCall"]>;
+type RenderResult = NonNullable<ToolDefinition["renderResult"]>;
+type RegisteredTool = Pick<ToolDefinition, "name" | "execute"> & {
+	renderCall?(...args: Parameters<RenderCall>): ReturnType<RenderCall>;
+	renderResult?(...args: Parameters<RenderResult>): ReturnType<RenderResult>;
+};
+
+const theme = createNoOpUIContext(() => false).theme;
 
 const collapsed = { expanded: false, isPartial: false };
 
@@ -40,20 +47,20 @@ const env: PreparedEnv = {
 	},
 };
 
-function collectTools(): Map<string, ToolDefinition> {
-	const tools = new Map<string, ToolDefinition>();
-	const pi = {
-		registerTool(tool: ToolDefinition) {
+function collectTools(): Map<string, RegisteredTool> {
+	const tools = new Map<string, RegisteredTool>();
+	const pi = stubExtensionApi({
+		registerTool(tool) {
 			tools.set(tool.name, tool);
 		},
 		on() {},
-	} as unknown as ExtensionAPI;
+	});
 	registerContainerTools(pi, async () => env);
 	registerInitTools(pi, async () => env, createRemoteBuildStatus());
 	return tools;
 }
 
-function tool(name: string): ToolDefinition {
+function tool(name: string): RegisteredTool {
 	const found = collectTools().get(name);
 	if (found === undefined) throw new Error(`${name} is not registered`);
 	return found;
@@ -107,11 +114,11 @@ function sessionResult(output: string, transport: unknown): AgentToolResult<unkn
 }
 
 function fakeContext(): ExtensionContext {
-	return {
+	return stubExtensionContext({
 		cwd: env.root,
 		agent: { name: "main", id: "a1", kind: "main", depth: 0 },
-		ui: { setStatus() {}, notify() {} },
-	} as unknown as ExtensionContext;
+		ui: createNoOpUIContext(() => false),
+	});
 }
 
 const previousLang = process.env.OMOMP_LANG;
@@ -152,7 +159,7 @@ test("in the terminal a container card starts with a head row: status glyph, lab
 	const head = card.children()[0]!;
 	expect(kinds(head)).toEqual(["text", "text", "text"]);
 	const [status, label, summary] = head.children();
-	expect(propsOf(status!, "text")).toMatchObject({ text: "ok", tone: "success" });
+	expect(propsOf(status!, "text")).toMatchObject({ text: theme.symbols.symbol("status.success"), tone: "success" });
 	expect(propsOf(label!, "text").spans).toEqual([{ t: "Container exec", s: "toolTitle strong" }]);
 	expect(propsOf(summary!, "text").spans).toEqual([{ t: "make test", s: "muted" }]);
 	expect(kinds(card.children()[1]!)).toEqual(["ansi", "kv"]);

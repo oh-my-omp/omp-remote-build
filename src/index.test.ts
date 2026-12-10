@@ -2,10 +2,12 @@ import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAgentIdentity, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAgentIdentity, ExtensionContext, ExtensionUIContext, ToolInfo } from "@oh-my-pi/pi-coding-agent";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { CONFIG_PATH } from "./config.ts";
 import remoteBuild from "./index.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
@@ -59,25 +61,30 @@ interface Plugin {
 function loadPlugin(): Plugin {
 	const plugin: Plugin = { handlers: new Map(), writes: [], active: [...BUILTINS] };
 	const tools: string[] = [];
-	const allTools = (): { name: string; sourceInfo: { source: string } }[] => [
-		...BUILTINS.map((name) => ({ name, sourceInfo: { source: "builtin" } })),
-		...tools.map((name) => ({ name, sourceInfo: { source: "extension" } })),
-	];
-	const pi = {
-		on: (event: string, handler: Handler) => {
-			plugin.handlers.set(event, handler);
-		},
-		registerTool: (tool: { name: string }) => {
-			tools.push(tool.name);
-		},
-		getActiveTools: () => [...plugin.active],
-		setActiveTools: async (names: string[]) => {
-			plugin.writes.push([...names]);
-			plugin.active = [...names];
-		},
-		getAllTools: allTools,
-	};
-	remoteBuild(pi as unknown as ExtensionAPI);
+	remoteBuild(
+		stubExtensionApi({
+			on<F extends Handler>(event: string, handler: F) {
+				plugin.handlers.set(event, handler);
+			},
+			registerTool: (tool) => {
+				tools.push(tool.name);
+			},
+			getActiveTools: () => [...plugin.active],
+			setActiveTools: async (names) => {
+				plugin.writes.push([...names]);
+				plugin.active = [...names];
+			},
+			getAllTools: () =>
+				[...BUILTINS.map((name) => ({ name, source: "builtin" })), ...tools.map((name) => ({ name, source: "extension" }))].map(
+					({ name, source }): ToolInfo => ({
+						name,
+						description: "",
+						parameters: {},
+						sourceInfo: { path: `<${source}:${name}>`, source, scope: "user", origin: "top-level" },
+					}),
+				),
+		}),
+	);
 	return plugin;
 }
 
@@ -95,19 +102,14 @@ function context(cwd: string, name = "main", spawned: Spawned = "main"): Harness
 	const sessionManager = SessionManager.inMemory(cwd);
 	if (spawned !== "main")
 		sessionManager.appendSessionInit({ systemPrompt: [], task: "t", tools: [], isolated: spawned === "isolated subagent" });
-	const ctx = {
-		cwd,
-		sessionManager,
-		agent,
-		model: undefined,
-		ui: {
-			notify: (message: string, level = "info") => {
-				notices.push(`${level}: ${message}`);
-			},
-			setStatus: () => {},
-		},
+	const notify: ExtensionUIContext["notify"] = (message, level = "info") => {
+		notices.push(`${level}: ${message}`);
 	};
-	return { ctx: ctx as unknown as ExtensionContext, notices };
+	const ui = Object.assign(
+		createNoOpUIContext(() => false),
+		{ notify },
+	);
+	return { ctx: stubExtensionContext({ cwd, sessionManager, agent, model: undefined, ui }), notices };
 }
 
 async function fire(plugin: Plugin, event: string, payload: unknown, harness: Harness): Promise<unknown> {
