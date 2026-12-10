@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { registerInitTools } from "./init.ts";
@@ -10,14 +12,16 @@ import type { PreparedEnv } from "./types.ts";
 
 const ENSURE_ENV_SENTINEL = "ensureEnv-reached-sentinel";
 
-function collectTools(): Map<string, ToolDefinition> {
-	const tools = new Map<string, ToolDefinition>();
-	const pi = {
-		registerTool(tool: ToolDefinition) {
+type RegisteredTool = Pick<ToolDefinition, "name" | "parameters" | "execute">;
+
+function collectTools(): Map<string, RegisteredTool> {
+	const tools = new Map<string, RegisteredTool>();
+	const pi = stubExtensionApi({
+		registerTool(tool) {
 			tools.set(tool.name, tool);
 		},
 		on() {},
-	} as unknown as ExtensionAPI;
+	});
 	const ensureEnv = async (_cwd: string): Promise<PreparedEnv> => {
 		throw new Error(ENSURE_ENV_SENTINEL);
 	};
@@ -27,14 +31,14 @@ function collectTools(): Map<string, ToolDefinition> {
 }
 
 function fakeContext(agentName: string): ExtensionContext {
-	return {
+	return stubExtensionContext({
 		cwd: "/tmp/worktree",
 		agent: { name: agentName, id: "a1", kind: "main", depth: 0 },
-		ui: { setStatus() {}, notify() {} },
-	} as unknown as ExtensionContext;
+		ui: createNoOpUIContext(() => false),
+	});
 }
 
-async function callTool(tool: ToolDefinition, args: unknown, ctx: ExtensionContext): Promise<unknown> {
+async function callTool(tool: RegisteredTool, args: unknown, ctx: ExtensionContext): Promise<unknown> {
 	return await tool.execute("tc-1", args as never, undefined, undefined, ctx);
 }
 

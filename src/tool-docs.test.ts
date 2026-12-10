@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { InternalUrlRouter, parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { stubExtensionApi } from "../omomp-shared/host-stub.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { type PluginToolName, TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
@@ -39,10 +40,12 @@ test("retained plugin tools inline core guidance without help:// or xd:// topics
 
 test("cterm:// registers conditionally without promptDoc and lists empty sessions", async () => {
 	const registered: Array<{ name: string; loadMode?: string; docTopics?: unknown }> = [];
-	const pi = {
-		registerTool: (tool: { name: string; loadMode?: string; docTopics?: unknown }) => registered.push(tool),
+	const pi = stubExtensionApi({
+		registerTool: (tool) => {
+			registered.push(tool);
+		},
 		on: () => {},
-	} as unknown as Parameters<typeof registerContainerTools>[0];
+	});
 
 	registerContainerTools(pi, async (cwd) => ({
 		root: cwd,
