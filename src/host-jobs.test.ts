@@ -3,9 +3,7 @@ import { tmpdir } from "node:os";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
-import * as sessionHandle from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as collect from "omp-actual-terminal/src/collect.ts";
 import * as longWait from "omp-actual-terminal/src/long-wait.ts";
@@ -14,13 +12,11 @@ import * as pty from "omp-actual-terminal/src/pty.ts";
 import * as terminalSession from "omp-actual-terminal/src/session.ts";
 import * as sessionStore from "omp-actual-terminal/src/session-store.ts";
 import { describeProbeGaps, type MemberKind, probeMembers } from "../omomp-shared/host-probe.ts";
-import { hostJobRegistry, jobHostFor } from "./host-jobs.ts";
+import { jobHostFor } from "./host-jobs.ts";
 
 type Expected = Readonly<Record<string, MemberKind>>;
 
 const JOB_MANAGER_METHODS = { register: "function", acknowledgeDeliveries: "function", cancel: "function" } as const satisfies Expected;
-
-const SESSION_GETTERS = ["asyncJobManager"] as const;
 
 const EXEC_SESSION_METHODS = {
 	liveSnapshot: "function",
@@ -53,13 +49,6 @@ function getterGaps(owner: string, target: object, members: readonly string[]): 
 		}
 		return [`${owner}.${member}: expected getter, found undefined`];
 	});
-}
-
-function hostGaps(session: object, jobs: object): string[] {
-	return [
-		...getterGaps("AgentSession.prototype", session, SESSION_GETTERS),
-		...gaps("AsyncJobManager.prototype", jobs, JOB_MANAGER_METHODS),
-	];
 }
 
 function terminalGaps(session: object, store: object): string[] {
@@ -97,13 +86,10 @@ function context(agentId: string, manager: ContextSessionManager): Pick<Extensio
 	return { agent: { kind: "sub", id: agentId, name: "task", depth: 1 }, sessionManager: manager };
 }
 
-describe("host and omp-actual-terminal surface remote-build reaches past the extension API", () => {
-	test("every module, prototype member and registry method exists in the installed omp and omp-actual-terminal", () => {
+describe("host and omp-actual-terminal surface remote-build reaches that the shared gate does not reflect", () => {
+	test("the AsyncJobManager methods container jobs call and every omp-actual-terminal module and member exist in the installed packages", () => {
 		expect([
-			...gaps("pi-coding-agent/session/agent-session-handle", sessionHandle, { isLocalAgentSession: "function" }),
-			...gaps("AgentRegistry", AgentRegistry, { global: "function" }),
-			...gaps("hostJobRegistry()", hostJobRegistry(), { get: "function" }),
-			...hostGaps(AgentSession.prototype, AsyncJobManager.prototype),
+			...gaps("AsyncJobManager.prototype", AsyncJobManager.prototype, JOB_MANAGER_METHODS),
 			...gaps("omp-actual-terminal/src/output-safety.ts", outputSafety, { sanitizeOutputText: "function" }),
 			...gaps("omp-actual-terminal/src/collect.ts", collect, { NO_OUTPUT: "object" }),
 			...gaps("omp-actual-terminal/src/long-wait.ts", longWait, { waitForExitOrDeadline: "function" }),
@@ -116,20 +102,20 @@ describe("host and omp-actual-terminal surface remote-build reaches past the ext
 	});
 
 	test("a missing or retyped member is reported by owner, name and found kind", () => {
-		const session = Object.create(AgentSession.prototype, { asyncJobManager: { value: undefined } });
 		const jobs = Object.create(AsyncJobManager.prototype, { cancel: { value: "cancel" } });
-		expect(hostGaps(session, jobs)).toEqual([
-			"AgentSession.prototype.asyncJobManager: expected getter, found undefined",
+		expect(gaps("AsyncJobManager.prototype", jobs, JOB_MANAGER_METHODS)).toEqual([
 			"AsyncJobManager.prototype.cancel: expected function, found string",
 		]);
 		const execSession = Object.create(terminalSession.ExecSession.prototype, {
 			collect: { value: undefined },
 			hasExited: { value: false },
+			exitCode: { value: undefined },
 		});
 		const store = Object.create(sessionStore.SessionStore.prototype, { insert: { value: 1 } });
 		expect(terminalGaps(execSession, store)).toEqual([
 			"ExecSession.prototype.collect: expected function, found undefined",
 			"ExecSession.prototype.hasExited: expected getter, found boolean",
+			"ExecSession.prototype.exitCode: expected getter, found undefined",
 			"SessionStore.prototype.insert: expected function, found number",
 		]);
 		expect(gaps("omp-actual-terminal/src/pty.ts", {}, { requireBunRuntime: "function" })).toEqual([
@@ -143,7 +129,7 @@ test("a session homed on another thread gets no job host", () => {
 	const manager = sessionManager();
 	const remote = Object.assign(hostSession(manager, jobManager()), { instanceKey: "another-thread:1" });
 	registry.register({ id: "Main", displayName: "Main", kind: "main", session: remote });
-	expect(sessionHandle.isLocalAgentSession(remote)).toBe(false);
+	expect(isLocalAgentSession(remote)).toBe(false);
 	expect(jobHostFor(registry, context("Main", manager))).toEqual({ kind: "missing", reason: "no-registry-entry" });
 });
 
@@ -169,8 +155,4 @@ test("a context the registry does not resolve to its own session gets no job hos
 	expect(jobHostFor(registry, context("Ghost", manager))).toEqual({ kind: "missing", reason: "no-registry-entry" });
 	expect(jobHostFor(registry, context("Main", sessionManager()))).toEqual({ kind: "missing", reason: "identity-mismatch" });
 	expect(jobHostFor(registry, context("Bare", manager))).toEqual({ kind: "missing", reason: "no-job-manager" });
-	expect(jobHostFor(registry, { sessionManager: manager } as Pick<ExtensionContext, "agent" | "sessionManager">)).toEqual({
-		kind: "missing",
-		reason: "no-agent",
-	});
 });

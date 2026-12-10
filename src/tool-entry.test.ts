@@ -39,7 +39,7 @@ function fakeContext(agentName: string): ExtensionContext {
 }
 
 async function callTool(tool: RegisteredTool, args: unknown, ctx: ExtensionContext): Promise<unknown> {
-	return await tool.execute("tc-1", args as never, undefined, undefined, ctx);
+	return await tool.execute("tc-1", args, undefined, undefined, ctx);
 }
 
 beforeEach(() => {
