@@ -1,5 +1,5 @@
-import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAgentIdentity, ExtensionContext, ExtensionUIContext, ToolInfo } from "@oh-my-pi/pi-coding-agent";
@@ -11,6 +11,7 @@ import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stu
 import { CONFIG_PATH } from "./config.ts";
 import remoteBuild from "./index.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
+import { shQuote } from "./remote-files.ts";
 
 const TURNS = 24;
 const OWN_TOOLS = ["container_exec", "container_write_stdin", "remote_env_init"];
@@ -49,6 +50,68 @@ const deadGitfile = optIn(join(root, "dead-gitfile"));
 writeFileSync(join(deadGitfile, ".git"), `gitdir: ${join(root, "vanished")}\n`);
 const linked = join(root, "linked");
 symlinkSync(main, linked, "dir");
+
+const realGit = Bun.which("git");
+if (realGit === null) throw new Error("git is not on PATH");
+const shimBin = join(root, "shim-bin");
+const gitLog = join(root, "git.log");
+mkdirSync(shimBin);
+writeFileSync(join(shimBin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shQuote(gitLog)}\nexec ${shQuote(realGit)} "$@"\n`, {
+	mode: 0o755,
+});
+
+const RECONCILE_CHILD = `
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { stubExtensionApi, stubExtensionContext } from ${JSON.stringify(join(import.meta.dir, "..", "omomp-shared", "host-stub.ts"))};
+import remoteBuild from ${JSON.stringify(join(import.meta.dir, "index.ts"))};
+const { cwds, turns } = JSON.parse(process.env.RB_SCENARIO);
+const handlers = new Map();
+const tools = [];
+const info = (name, source) => ({ name, description: "", parameters: {}, sourceInfo: { path: name, source, scope: "user", origin: "top-level" } });
+remoteBuild(stubExtensionApi({
+	on: (event, handler) => handlers.set(event, handler),
+	registerTool: (tool) => tools.push(tool.name),
+	getActiveTools: () => ["read", "edit"],
+	setActiveTools: async () => {},
+	getAllTools: () => [...["read", "edit"].map((name) => info(name, "builtin")), ...tools.map((name) => info(name, "extension"))],
+}));
+const notices = [];
+const ui = Object.assign(createNoOpUIContext(() => false), { notify: (message, level = "info") => notices.push(level + ": " + message) });
+const agent = { kind: "main", id: "Main", name: "main", depth: 0 };
+const contexts = cwds.map((cwd) => stubExtensionContext({ cwd, sessionManager: SessionManager.inMemory(cwd), agent, model: undefined, ui }));
+for (let turn = 0; turn < turns; turn++) {
+	for (const ctx of contexts) await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "x" }, ctx);
+}
+console.log(JSON.stringify(notices));`;
+
+interface GitTrace {
+	readonly git: string[];
+	readonly notices: string[];
+}
+
+async function reconcileOverGitShim(cwds: readonly string[], turns: number, ceiling?: string): Promise<GitTrace> {
+	rmSync(gitLog, { force: true });
+	const child = Bun.spawn([process.execPath, "-e", RECONCILE_CHILD], {
+		cwd: join(import.meta.dir, ".."),
+		env: {
+			...process.env,
+			...(ceiling === undefined ? {} : { GIT_CEILING_DIRECTORIES: ceiling }),
+			PATH: `${shimBin}:${process.env.PATH}`,
+			RB_SCENARIO: JSON.stringify({ cwds, turns }),
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+	if (code !== 0) throw new Error(`reconcile harness exited ${code}: ${stderr}`);
+	const git = existsSync(gitLog)
+		? readFileSync(gitLog, "utf8")
+				.split("\n")
+				.filter((line) => line !== "")
+		: [];
+	return { git, notices: JSON.parse(stdout.trim().split("\n").at(-1) ?? "[]") };
+}
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -135,39 +198,21 @@ function reminderOf(result: unknown): string {
 	throw new Error(`before_agent_start returned no reminder: ${JSON.stringify(result)}`);
 }
 
-const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
-
 beforeEach(() => {
 	InternalUrlRouter.resetForTests();
 });
 
 afterEach(() => {
 	InternalUrlRouter.resetForTests();
-	if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-	else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
 });
 
 afterAll(() => {
 	rmSync(root, { recursive: true, force: true });
 });
 
-test("per-turn tool reconciliation judges every directory from the filesystem without starting a process", async () => {
-	const plugin = loadPlugin();
-	const harnesses = [main, worktree, plain, nested].map((cwd) => context(cwd));
-	const spawns = spyOn(Bun, "spawn");
-	try {
-		for (let turn = 0; turn < TURNS; turn++) {
-			for (const harness of harnesses) await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, harness);
-		}
-		expect(spawns.mock.calls).toEqual([]);
-
-		process.env.GIT_CEILING_DIRECTORIES = root;
-		await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, harnesses[0]!);
-		expect(spawns.mock.calls.map(([argv]) => (Array.isArray(argv) ? argv[0] : undefined))).toEqual(["git"]);
-	} finally {
-		spawns.mockRestore();
-	}
-	expect(harnesses.flatMap((harness) => harness.notices)).toEqual([]);
+test("per-turn tool reconciliation judges every directory from the filesystem without running git, and asks git once when git's own search rules apply", async () => {
+	expect(await reconcileOverGitShim([main, worktree, plain, nested], TURNS)).toEqual({ git: [], notices: [] });
+	expect(await reconcileOverGitShim([main], 1, root)).toEqual({ git: [`-C ${main} rev-parse --show-toplevel`], notices: [] });
 });
 
 test("a session in a remote-build checkout enables the container tools and the init or build tool its agent uses, elsewhere none", async () => {

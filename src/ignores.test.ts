@@ -1,8 +1,9 @@
-import { afterAll, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterAll, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deriveIgnoreRules } from "./ignores.ts";
+import { shQuote } from "./remote-files.ts";
 import type { RemoteBuildConfig } from "./types.js";
 
 const scratchRepos: string[] = [];
@@ -38,18 +39,46 @@ async function trackedRepo(files: number): Promise<string> {
 	return root;
 }
 
+const realGit = Bun.which("git");
+if (realGit === null) throw new Error("git is not on PATH");
+const shimDir = await mkdtemp(join(tmpdir(), "rb-ignore-shim-"));
+scratchRepos.push(shimDir);
+const gitInputLog = join(shimDir, "git-input.log");
+await mkdir(join(shimDir, "bin"));
+await writeFile(
+	join(shimDir, "bin", "git"),
+	[
+		"#!/bin/sh",
+		"input=$(mktemp)",
+		'cat > "$input"',
+		`wc -c < "$input" >> ${shQuote(gitInputLog)}`,
+		`${shQuote(realGit)} "$@" < "$input"`,
+		"status=$?",
+		'rm -f "$input"',
+		"exit $status",
+		"",
+	].join("\n"),
+	{ mode: 0o755 },
+);
+
+const DERIVE_CHILD = `
+import { deriveIgnoreRules } from ${JSON.stringify(join(import.meta.dir, "ignores.ts"))};
+await deriveIgnoreRules(process.env.RB_ROOT, JSON.parse(process.env.RB_CONFIG));`;
+
 async function gitInput(root: string, config: RemoteBuildConfig): Promise<{ readonly spawns: number; readonly stdinBytes: number }> {
-	const spawns = spyOn(Bun, "spawn");
-	try {
-		await deriveIgnoreRules(root, config);
-		const stdinBytes = spawns.mock.calls.reduce((total, [, options]) => {
-			const stdin = typeof options === "object" && options !== null && "stdin" in options ? options.stdin : undefined;
-			return total + (stdin instanceof Uint8Array ? stdin.byteLength : 0);
-		}, 0);
-		return { spawns: spawns.mock.calls.length, stdinBytes };
-	} finally {
-		spawns.mockRestore();
-	}
+	await rm(gitInputLog, { force: true });
+	const child = Bun.spawn([process.execPath, "-e", DERIVE_CHILD], {
+		env: { ...process.env, PATH: `${join(shimDir, "bin")}:${process.env.PATH}`, RB_ROOT: root, RB_CONFIG: JSON.stringify(config) },
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	if (code !== 0) throw new Error(`ignore derivation exited ${code}: ${stderr}`);
+	const counts = (await readFile(gitInputLog, "utf8"))
+		.split("\n")
+		.filter((line) => line.trim() !== "")
+		.map((line) => Number(line.trim()));
+	return { spawns: counts.length, stdinBytes: counts.reduce((total, bytes) => total + bytes, 0) };
 }
 
 test("git receives the same input whether a checkout tracks five files or four hundred, and only include paths grow it", async () => {
