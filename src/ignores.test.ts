@@ -12,8 +12,7 @@ afterAll(async () => {
 });
 
 const ignoreOnlyConfig: RemoteBuildConfig = {
-	imageSource: { kind: "dockerfile", dockerfile: "Dockerfile" },
-	dockerfile: null,
+	imageSource: { kind: "dockerfile", path: "Dockerfile" },
 	bootstrap: null,
 	workdir: "/workspace",
 	shell: "bash",
@@ -22,7 +21,7 @@ const ignoreOnlyConfig: RemoteBuildConfig = {
 	containerFiles: {},
 	volumes: [],
 	env: {},
-} as unknown as RemoteBuildConfig;
+};
 
 async function trackedRepo(files: number): Promise<string> {
 	const root = await mkdtemp(join(tmpdir(), "rb-ignore-load-"));
