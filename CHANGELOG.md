@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-10
+
 ### Changed
 
 - Changed the container PTY settled screen to collect the current session output instead of returning a pending snapshot
