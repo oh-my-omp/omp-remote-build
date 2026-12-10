@@ -158,8 +158,9 @@ test("the ssh stdin oracle rejects buffered bytes, a streamed copy of the source
 	expect(await overSsh(["write-bytes", bufferedTarget, source])).toEqual(OK);
 	expect(byteViolations(sourceBytes, readFileSync(bufferedTarget))).toEqual([]);
 	const buffered = descriptors();
+	const bufferedKind = buffered[0]?.kind;
 	expect(sshStdinViolations(buffered, sourceIdentity)).toEqual([
-		"ssh stdin: stream, expected file",
+		...(bufferedKind === "file" ? [] : [`ssh stdin: ${bufferedKind}, expected file`]),
 		`ssh stdin: dev ${buffered[0]?.dev} ino ${buffered[0]?.ino}, expected dev ${sourceIdentity.dev} ino ${sourceIdentity.ino}`,
 	]);
 
@@ -174,6 +175,7 @@ test("the ssh stdin oracle rejects buffered bytes, a streamed copy of the source
 
 	const streamed: DescriptorRecord = { label: "ssh stdin", kind: "file", ...sourceIdentity };
 	expect(sshStdinViolations([streamed], sourceIdentity)).toEqual([]);
+	expect(sshStdinViolations([{ ...streamed, kind: "stream" }], sourceIdentity)).toEqual(["ssh stdin: stream, expected file"]);
 	expect(sshStdinViolations([], sourceIdentity)).toEqual(["ssh stdin: 0 records, expected 1"]);
 	expect(sshStdinViolations([streamed, streamed], sourceIdentity)).toEqual(["ssh stdin: 2 records, expected 1"]);
 });
