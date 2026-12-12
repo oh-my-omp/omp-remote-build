@@ -1,0 +1,601 @@
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import {
+	type CommonVerifyContext,
+	defineUiE2eSuite,
+	type TernMatchedElement,
+	type TernScreen,
+	type TernTreeNode,
+	type TuiCellStyle,
+	type TuiScreen,
+	type TuiTextMatch,
+	ternStyleKey,
+	ternStylesDiffer,
+	tuiColorKey,
+	tuiStyleKey,
+	tuiStylesDiffer,
+	type UiE2eFixtureContext,
+	type UiE2eProviderScript,
+	type UiE2eRequest,
+	type UiE2eScenario,
+	type UiE2eTurn,
+	type UiSurfaceTarget,
+} from "../omomp-shared/ui-e2e.ts";
+import { field, formatReport, lineValue, type ReportField, tailValue } from "../src/report.ts";
+import { LOOPBACK_IMAGE, LOOPBACK_SERVER, type LoopbackTiming, startLoopbackHost } from "./loopback-host.ts";
+
+const TOOL_CARDS: UiSurfaceTarget = { kind: "tool-render", file: "src/render.ts" };
+const STATUS_BAR: UiSurfaceTarget = { kind: "status", file: "src/status.ts", name: "remote-build" };
+
+const PROMPT = "prepare the loopback build environment";
+const INIT_NOTE = "Initializing the remote-build environment on the loopback host.";
+const DONE = "Loopback environment checked.";
+const DONE_FAILED = "The loopback deployment failed as reported.";
+const STATUS_PREFIX = "remote-build:";
+const STATUS_SYNC = "remote-build: init sync";
+const STATUS_DEPLOY = "remote-build: init deploy";
+const EXEC_OUTPUT = "ui-e2e-42";
+const PROJECT_TOOLS = ["container_exec", "container_write_stdin", "remote_env_init"] as const;
+const TIMING: LoopbackTiming = { flushMs: 2_500, deployMs: 2_500, failRedeploy: false };
+const LIVE_TIMEOUT_MS = 60_000;
+
+const REPLAY_FILE = "preparer-session.jsonl";
+const REPLAY_USER = "build the preparer image";
+const REPLAY_DONE = "The preparer image is built.";
+const REPLAY_IMAGE = "ui-e2e/project-0123456789:4f2a";
+const REPLAY_BUILD_TAIL = `#4 [1/2] FROM ui-e2e/base\n#5 [2/2] RUN apk add make\n#6 naming to ${REPLAY_IMAGE} done`;
+const REPLAY_FIELDS: readonly ReportField[] = [
+	field("image", lineValue(`${REPLAY_IMAGE} built`)),
+	field("build_output_tail", tailValue(REPLAY_BUILD_TAIL)),
+	field("container", lineValue(`rb-work-0123456789 recreated from ${REPLAY_IMAGE}; earlier container sessions have ended`)),
+	field("bootstrap", lineValue("none")),
+	field("candidate", lineValue("this Dockerfile and bootstrap are published when your final report has result: success")),
+];
+
+const SESSION_TURNS: readonly UiE2eTurn[] = [
+	{ text: INIT_NOTE, calls: [{ name: "remote_env_init", arguments: {} }] },
+	{ calls: [{ name: "container_exec", arguments: { input: "echo ui-e2e-$((6*7))\n", yield_time_ms: 1_500 } }] },
+	{ calls: [{ name: "container_write_stdin", arguments: { session_id: 1, text: "exit", enter: true, yield_time_ms: 2_000 } }] },
+	{ calls: [{ name: "container_write_stdin", arguments: { session_id: 1, text: "pwd", enter: true } }] },
+];
+
+/** Answers each request with the turn for the number of tool results it carries, then with `last`. */
+function scripted(turns: readonly UiE2eTurn[], last: string): UiE2eProviderScript {
+	return {
+		kind: "dynamic",
+		reply(request: UiE2eRequest) {
+			const results = request.messages.filter(
+				(message) => typeof message === "object" && message !== null && "role" in message && message.role === "tool",
+			).length;
+			return turns[results] ?? { text: last };
+		},
+	};
+}
+
+/** The loopback worktree gives the main agent its three project tools and keeps the preparer's tool from it. */
+function assertProjectTools(ctx: CommonVerifyContext): void {
+	const first = ctx.requests[0];
+	assert.ok(first !== undefined, "omp sent no request");
+	for (const name of PROJECT_TOOLS) assert.ok(first.toolNames.includes(name), `${name} is not offered: ${first.toolNames.join(", ")}`);
+	assert.ok(!first.toolNames.includes("remote_env_build_image"), "remote_env_build_image is offered outside the preparer");
+}
+
+// ── omp TUI ────────────────────────────────────────────────────────────────
+
+function below(screen: TuiScreen, text: string, after: number): TuiTextMatch {
+	const match = screen.findText(text).find((candidate) => candidate.row > after);
+	assert.ok(match !== undefined, `${JSON.stringify(text)} is not on the screen below row ${after}\n${screen.dumpAnnotated()}`);
+	return match;
+}
+
+/** A kv row of a card body: `key` then `value` on one row below `after`. */
+function kvRow(screen: TuiScreen, key: string, value: string, after: number): { readonly key: TuiTextMatch; readonly value: TuiTextMatch } {
+	const valueMatch = screen
+		.findText(value)
+		.find((candidate) => candidate.row > after && candidate.lineText.trimStart().startsWith(`${key} `));
+	assert.ok(valueMatch !== undefined, `no "${key}  ${value}" row below row ${after}\n${screen.dumpAnnotated()}`);
+	const keyMatch = screen.findText(key).find((candidate) => candidate.row === valueMatch.row && candidate.col < valueMatch.col);
+	assert.ok(keyMatch !== undefined, `the "${value}" row has no "${key}" key\n${screen.dumpAnnotated()}`);
+	return { key: keyMatch, value: valueMatch };
+}
+
+/** The head row of a card: outcome glyph, the label in the tool title style, then the muted argument summary. */
+function headRow(
+	screen: TuiScreen,
+	label: string,
+	summary: string | undefined,
+	after: number,
+): { readonly label: TuiTextMatch; readonly glyph: TuiCellStyle } {
+	const labelMatch = below(screen, label, after);
+	const glyph = screen.rowAt(labelMatch.row)?.cells.find((cell) => cell.col === labelMatch.col - 2);
+	assert.ok(glyph !== undefined && glyph.char.trim() !== "", `the ${label} head row has no outcome glyph\n${screen.dumpAnnotated()}`);
+	assert.ok(
+		labelMatch.dominantStyle.bold,
+		`the ${label} label is not in the bold tool title style (${tuiStyleKey(labelMatch.dominantStyle)})`,
+	);
+	if (summary !== undefined) {
+		const summaryMatch = screen
+			.findText(summary)
+			.find((candidate) => candidate.row === labelMatch.row && candidate.col > labelMatch.endCol);
+		assert.ok(summaryMatch !== undefined, `the ${label} head row lacks the summary ${JSON.stringify(summary)}\n${screen.dumpAnnotated()}`);
+		assert.ok(
+			tuiStylesDiffer(summaryMatch.dominantStyle, labelMatch.dominantStyle),
+			`the ${label} summary is not muted against the label (${tuiStyleKey(summaryMatch.dominantStyle)})`,
+		);
+	}
+	return { label: labelMatch, glyph: glyph.style };
+}
+
+function assertTone(glyph: TuiCellStyle, tone: TuiCellStyle, what: string): void {
+	assert.notEqual(glyph.fg.kind, "default", `${what}: the outcome glyph has no colour`);
+	assert.equal(tuiColorKey(glyph.fg), tuiColorKey(tone.fg), `${what}: the outcome glyph is not painted in the outcome tone`);
+}
+
+function assertStatusCleared(screen: TuiScreen): void {
+	assert.equal(screen.findText(STATUS_PREFIX).length, 0, `the remote-build status outlived the init call\n${screen.dumpAnnotated()}`);
+}
+
+function assertSessionTui(screen: TuiScreen): void {
+	assertStatusCleared(screen);
+	const note = below(screen, INIT_NOTE, -1);
+
+	const init = headRow(screen, "Remote env init", undefined, note.row);
+	const ready = kvRow(screen, "status", "ready", init.label.row);
+	assert.ok(tuiStylesDiffer(ready.value.dominantStyle, ready.key.dominantStyle), "ready is painted like its muted key");
+	assertTone(init.glyph, ready.value.dominantStyle, "remote_env_init ready");
+	kvRow(screen, "container", `on server ${LOOPBACK_SERVER}`, init.label.row);
+	kvRow(screen, "image", LOOPBACK_IMAGE, init.label.row);
+	kvRow(screen, "image source", "configured image", init.label.row);
+
+	const exec = headRow(screen, "Container exec", "echo ui-e2e-$((6*7))", init.label.row);
+	const output = screen.findText(EXEC_OUTPUT).find((match) => match.row > exec.label.row && match.lineText.trim() === EXEC_OUTPUT);
+	assert.ok(output !== undefined, `the container_exec body does not show the container output line\n${screen.dumpAnnotated()}`);
+	kvRow(screen, "session", "1", output.row);
+	const running = kvRow(screen, "transport", "running", output.row);
+	assertTone(exec.glyph, ready.value.dominantStyle, "container_exec");
+
+	const exited = headRow(screen, "Container stdin", "session 1 · exit · enter", running.value.row);
+	assertTone(exited.glyph, ready.value.dominantStyle, "container_write_stdin exit");
+	const closed = kvRow(screen, "transport", "exited (km 0)", exited.label.row);
+
+	const refused = headRow(screen, "Container stdin", "session 1 · pwd · enter", closed.value.row);
+	const message = below(screen, "Unknown container session 1", refused.label.row);
+	assert.notEqual(
+		tuiColorKey(message.dominantStyle.fg),
+		tuiColorKey(ready.value.dominantStyle.fg),
+		"the refusal is painted in the success tone",
+	);
+	assertTone(refused.glyph, message.dominantStyle, "container_write_stdin refusal");
+	below(screen, DONE, message.row);
+}
+
+function assertFailureTui(screen: TuiScreen): void {
+	assertStatusCleared(screen);
+	const init = headRow(screen, "Remote env init", undefined, below(screen, INIT_NOTE, -1).row);
+	const failed = kvRow(screen, "status", "failed", init.label.row);
+	assert.ok(tuiStylesDiffer(failed.value.dominantStyle, failed.key.dominantStyle), "failed is painted like its muted key");
+	assertTone(init.glyph, failed.value.dominantStyle, "remote_env_init failed");
+	kvRow(screen, "image", LOOPBACK_IMAGE, init.label.row);
+	const error = kvRow(screen, "error", "Komodo deployment", init.label.row);
+	assert.equal(tuiStyleKey(error.value.dominantStyle), tuiStyleKey(failed.value.dominantStyle), "the error line is not in the error tone");
+	below(screen, DONE_FAILED, error.value.row);
+}
+
+function assertReplayTui(screen: TuiScreen): void {
+	const build = headRow(screen, "Remote env build image", "no bootstrap", below(screen, REPLAY_USER, -1).row);
+	assert.notEqual(build.glyph.fg.kind, "default", "the remote_env_build_image outcome glyph has no colour");
+	const image = kvRow(screen, "image", `${REPLAY_IMAGE} built`, build.label.row);
+	kvRow(screen, "bootstrap", "none", build.label.row);
+	kvRow(screen, "candidate", "published when your final report has result: success", build.label.row);
+	const label = below(screen, "build output", image.value.row);
+	assert.equal(label.lineText.trim(), "build output", `the build output label is not on its own row\n${screen.dumpAnnotated()}`);
+	const tail = below(screen, `#6 naming to ${REPLAY_IMAGE} done`, label.row);
+	assert.ok(tail.row <= label.row + 4, `the build output tail does not follow its label\n${screen.dumpAnnotated()}`);
+	below(screen, REPLAY_DONE, tail.row);
+}
+
+// ── Tern ───────────────────────────────────────────────────────────────────
+
+async function poll<T>(read: () => Promise<T | undefined>, timeoutMs: number): Promise<T | undefined> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const value = await read();
+		if (value !== undefined || Date.now() > deadline) return value;
+		await Bun.sleep(150);
+	}
+}
+
+async function waitFor<T>(what: string, read: () => Promise<T | undefined>, timeoutMs = 5_000): Promise<T> {
+	const value = await poll(read, timeoutMs);
+	if (value === undefined) assert.fail(`Tern: timed out after ${timeoutMs}ms waiting for ${what}`);
+	return value;
+}
+
+function centre(node: TernTreeNode): string {
+	return `${Math.round(node.rect[0] + node.rect[2] / 2)} ${Math.round(node.rect[1] + node.rect[3] / 2)}`;
+}
+
+/**
+ * Polls the composer while the turn runs: the distinct remote-build statuses in the order they showed, each in the
+ * composer's fact row beside the place chip, until `done` is shown with no status left.
+ */
+async function watchStatus(screen: TernScreen, done: string): Promise<readonly string[]> {
+	const seen: string[] = [];
+	await waitFor(
+		`${JSON.stringify(done)} with the remote-build status cleared`,
+		async () => {
+			const nodes = await screen.tree();
+			const status = nodes.find((node) => node.className.includes("sf-seg-t") && node.text.startsWith(STATUS_PREFIX));
+			if (status !== undefined) {
+				const place = nodes.find((node) => node.className.includes("sf-place-leaf"));
+				assert.ok(place !== undefined, "Tern shows no composer place chip");
+				assert.ok(status.rect[2] > 0 && status.rect[3] > 0, `the status ${status.text} has no area`);
+				assert.ok(Math.abs(status.rect[1] - place.rect[1]) <= 4, `the status ${status.text} is not in the composer fact row`);
+				if (seen.at(-1) !== status.text) seen.push(status.text);
+				return undefined;
+			}
+			return nodes.some((node) => node.text === done) ? true : undefined;
+		},
+		LIVE_TIMEOUT_MS,
+	);
+	return seen;
+}
+
+/** The tool rows once two reads agree on their places: the transcript has stopped scrolling. */
+async function stableRows(screen: TernScreen): Promise<readonly TernTreeNode[]> {
+	let previous = "";
+	return waitFor("the tool rows to stop moving", async () => {
+		const rows = await screen.tree(".sf-work-text");
+		const layout = JSON.stringify(rows.map((row) => [row.text, row.rect]));
+		const stable = layout === previous;
+		previous = layout;
+		return stable ? rows : undefined;
+	});
+}
+
+/** Lets the finished turn settle: `plugins expect` runs the pane's virtual time until `done` shows, then all tool rows hold still. */
+async function settle(screen: TernScreen, done: string, toolRows: number): Promise<void> {
+	await screen.expectSurface(done);
+	await waitFor(`${toolRows} tool rows`, async () => ((await stableRows(screen)).length === toolRows ? true : undefined));
+}
+
+/**
+ * Clicks the `index`-th tool row until it is the only open row with the only open card and card body (`open`), or
+ * until no row, card or body is open: a card still folding away keeps its body on screen. A scroll that starts
+ * after the rows held still can move the row from under the click, so a click that missed is aimed again.
+ */
+async function toggleCard(screen: TernScreen, index: number, title: string, open: boolean): Promise<void> {
+	const want = JSON.stringify({ rows: open ? [index] : [], cards: open ? 1 : 0, bodies: open ? 1 : 0 });
+	const state = async (): Promise<string> => {
+		const [lines, cards, bodies] = await Promise.all([
+			screen.tree(".sf-work-line"),
+			screen.tree(".sf-work-open"),
+			screen.tree(".sf-tool-body"),
+		]);
+		return JSON.stringify({
+			rows: lines.flatMap((line, at) => (line.className.split(" ").includes("open") ? [at] : [])),
+			cards: cards.length,
+			bodies: bodies.filter((body) => body.rect[3] > 0).length,
+		});
+	};
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const row = (await stableRows(screen))[index];
+		assert.ok(row?.text === title, `tool row ${index} is not ${title}`);
+		await screen.click(centre(row));
+		if (await poll(async () => ((await state()) === want ? true : undefined), 3_000)) return;
+	}
+	assert.fail(`Tern: three clicks on ${title} left ${await state()}, not ${want}`);
+}
+
+type TernCard = {
+	readonly kv: ReadonlyMap<string, TernTreeNode>;
+	readonly body: readonly TernTreeNode[];
+};
+
+/** What the screen shows between the `index`-th tool row and the next one, with its kv rows by key. */
+async function cardBody(screen: TernScreen, index: number): Promise<TernCard> {
+	const nodes = await screen.tree();
+	const titles = nodes.filter((node) => node.className.includes("sf-work-text"));
+	const top = titles[index];
+	assert.ok(top !== undefined, `tool row ${index} vanished once opened`);
+	const end = titles[index + 1]?.rect[1] ?? Number.POSITIVE_INFINITY;
+	const body = nodes.filter((node) => node.rect[1] > top.rect[1] + top.rect[3] && node.rect[1] < end && node.rect[3] > 0);
+	const kv = new Map<string, TernTreeNode>();
+	for (const key of body.filter((node) => node.className === "sf-kv-k")) {
+		const value = body.find(
+			(node) =>
+				node !== key &&
+				Math.abs(node.rect[1] - key.rect[1]) <= 2 &&
+				node.rect[0] > key.rect[0] &&
+				node.text !== "" &&
+				node.className.startsWith("sf-"),
+		);
+		if (value !== undefined) kv.set(key.text, value);
+	}
+	return { kv, body };
+}
+
+/**
+ * Opens the `index`-th tool card of the folded work group (its native title must be `title`, its outcome state
+ * `state`) and reads its body once the kv rows `keys` show and it holds still; a body the host clamps is shown in
+ * full first. Callers open one card at a time and fold it before the next, so every row on screen between this
+ * title and the next belongs to it; the last one stays open for the run's final screenshot.
+ */
+async function openCard(
+	screen: TernScreen,
+	index: number,
+	title: string,
+	state: "st-done" | "st-error",
+	keys: readonly string[],
+): Promise<TernCard> {
+	await toggleCard(screen, index, title, true);
+	const opened = await waitFor(`the ${title} card to open`, async () => {
+		const cards = await screen.tree(".sf-work-open");
+		return cards.length === 1 ? cards[0] : undefined;
+	});
+	assert.ok(opened.className.split(" ").includes(state), `${title} is not an ${state} card: ${opened.className}`);
+	let previous = "";
+	let shownAll = false;
+	let last: TernCard | undefined;
+	const card = await poll(async () => {
+		last = await cardBody(screen, index);
+		const missing = keys.some((key) => !last?.kv.has(key));
+		const more = last.body.find((node) => node.className.split(" ").includes("sf-tool-more"));
+		if (missing && more !== undefined && !shownAll) {
+			shownAll = true;
+			await screen.click(centre(more));
+			return undefined;
+		}
+		const layout = JSON.stringify(last.body.map((node) => [node.className, node.text, node.rect]));
+		const ready = !missing && layout === previous && last.body.some((node) => node.className.split(" ").includes("sf-tool-body"));
+		previous = layout;
+		return ready ? last : undefined;
+	}, 8_000);
+	assert.ok(
+		card !== undefined,
+		`${title}: the body never held [${keys.join(", ")}]; it shows [${[...(last?.kv.keys() ?? [])].join(", ")}]`,
+	);
+	return card;
+}
+
+function assertKv(card: TernCard, title: string, expected: Readonly<Record<string, string>>): void {
+	for (const [key, value] of Object.entries(expected)) {
+		const node = card.kv.get(key);
+		assert.ok(node !== undefined, `${title}: no ${key} row in [${[...card.kv.keys()].join(", ")}]`);
+		assert.ok(node.text.includes(value), `${title}: ${key} shows ${JSON.stringify(node.text)}, not ${JSON.stringify(value)}`);
+	}
+}
+
+/** `value` is painted with `toneClass` and in another computed style than its kv key. */
+async function assertToned(screen: TernScreen, key: string, value: string, toneClass: string): Promise<TernMatchedElement> {
+	const toned = await screen.findByText(`.${toneClass}`, value);
+	const label = await screen.findByText(".sf-kv-k", key);
+	assert.ok(toned !== undefined && label !== undefined, `Tern: ${key} ${value} is not painted with .${toneClass}`);
+	assert.ok(toned.computed.visible, `Tern: ${value} is not visible`);
+	assert.ok(
+		ternStylesDiffer(toned.computed, label.computed) && toned.computed.color !== label.computed.color,
+		`Tern: ${value} (${ternStyleKey(toned.computed)}) is painted like its key (${ternStyleKey(label.computed)})`,
+	);
+	return toned;
+}
+
+/** The card body holds a terminal screen block above its kv rows. */
+function assertScreenBlock(card: TernCard, title: string): void {
+	const block = card.body.find((node) => node.className.split(" ").includes("sf-ansi"));
+	const session = card.kv.get("session");
+	assert.ok(block !== undefined && block.rect[2] > 0 && block.rect[3] >= 16, `${title}: the body shows no container screen`);
+	assert.ok(session !== undefined && block.rect[1] < session.rect[1], `${title}: the container screen is not above the session fields`);
+}
+
+async function assertSessionTern(screen: TernScreen): Promise<void> {
+	assert.deepEqual(
+		await watchStatus(screen, DONE),
+		[STATUS_SYNC, STATUS_DEPLOY],
+		"the remote-build status did not step from sync to deploy",
+	);
+	await settle(screen, DONE, SESSION_TURNS.length);
+	const exec = await openCard(screen, 1, "Container exec", "st-done", ["session", "transport"]);
+	assertKv(exec, "Container exec", { session: "1", transport: "running" });
+	assertScreenBlock(exec, "Container exec");
+	await toggleCard(screen, 1, "Container exec", false);
+	const exited = await openCard(screen, 2, "Container stdin", "st-done", ["session", "transport"]);
+	assertKv(exited, "Container stdin", { session: "1", transport: "exited (km 0)" });
+	assertScreenBlock(exited, "Container stdin");
+	await toggleCard(screen, 2, "Container stdin", false);
+	const refused = await openCard(screen, 3, "Container stdin", "st-error", []);
+	assert.equal(refused.kv.size, 0, "the refused container_write_stdin shows session fields instead of the host's error card");
+	await toggleCard(screen, 3, "Container stdin", false);
+	const init = await openCard(screen, 0, "Remote env init", "st-done", ["status", "container", "image", "image source", "bootstrap"]);
+	assertKv(init, "Remote env init", {
+		status: "ready",
+		container: `on server ${LOOPBACK_SERVER}`,
+		image: LOOPBACK_IMAGE,
+		"image source": "configured image",
+		bootstrap: "none",
+	});
+	await assertToned(screen, "status", "ready", "sf-t-success");
+}
+
+async function assertFailureTern(screen: TernScreen): Promise<void> {
+	assert.deepEqual(
+		await watchStatus(screen, DONE_FAILED),
+		[STATUS_SYNC, STATUS_DEPLOY],
+		"the remote-build status did not step from sync to deploy",
+	);
+	await settle(screen, DONE_FAILED, 1);
+	const init = await openCard(screen, 0, "Remote env init", "st-error", ["status", "image", "error"]);
+	assertKv(init, "Remote env init", { status: "failed", image: LOOPBACK_IMAGE, error: "Komodo deployment" });
+	const failed = await assertToned(screen, "status", "failed", "sf-t-error");
+	const error = await assertToned(screen, "error", "Komodo deployment", "sf-t-error");
+	assert.equal(error.computed.color, failed.computed.color, "the error line is not in the error tone");
+}
+
+async function assertReplayTern(screen: TernScreen): Promise<void> {
+	await settle(screen, REPLAY_DONE, 1);
+	const card = await openCard(screen, 0, "Remote env build image", "st-done", ["image", "bootstrap", "candidate"]);
+	assertKv(card, "Remote env build image", { image: `${REPLAY_IMAGE} built`, bootstrap: "none", candidate: "result: success" });
+	const label = card.body.find((node) => node.text === "build output");
+	const code = card.body.find((node) => node.className.split(" ").includes("sf-code"));
+	const last = card.body.find((node) => node.text === `#6 naming to ${REPLAY_IMAGE} done`);
+	assert.ok(label !== undefined, "Tern: the build output label is missing");
+	assert.ok(code !== undefined && last !== undefined, "Tern: the build output tail is not shown as a code block");
+	assert.ok(label.className.includes("sf-t-muted"), `Tern: the build output label is not muted (${label.className})`);
+	assert.ok(code.rect[1] > label.rect[1], "Tern: the build output tail is not below its label");
+	assert.ok(
+		last.rect[1] >= code.rect[1] && last.rect[1] + last.rect[3] <= code.rect[1] + code.rect[3] + 1,
+		"Tern: the last build output line is outside the code block",
+	);
+}
+
+// ── scenarios ──────────────────────────────────────────────────────────────
+
+function replaySession(cwd: string): string {
+	const at = (second: number): string => new Date(Date.UTC(2026, 11, 12, 0, 0, second)).toISOString();
+	const usage = {
+		input: 1,
+		output: 1,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 2,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const assistant = (second: number, stopReason: "toolUse" | "stop", content: readonly unknown[]) => ({
+		role: "assistant",
+		content,
+		api: "openai-completions",
+		provider: "scripted",
+		model: "main",
+		usage,
+		stopReason,
+		timestamp: Date.parse(at(second)),
+	});
+	const messages = [
+		{ role: "user", content: [{ type: "text", text: REPLAY_USER }], timestamp: Date.parse(at(1)) },
+		assistant(2, "toolUse", [
+			{
+				type: "toolCall",
+				id: "call_build_1",
+				name: "remote_env_build_image",
+				arguments: { dockerfile: "FROM ui-e2e/base\nRUN apk add make\n", no_bootstrap: true },
+			},
+		]),
+		{
+			role: "toolResult",
+			toolCallId: "call_build_1",
+			toolName: "remote_env_build_image",
+			content: [{ type: "text", text: formatReport(REPLAY_FIELDS) }],
+			details: { fields: REPLAY_FIELDS },
+			isError: false,
+			timestamp: Date.parse(at(3)),
+		},
+		assistant(4, "stop", [{ type: "text", text: REPLAY_DONE }]),
+	];
+	const entries = [
+		{ type: "session", version: 3, id: "01a26a27-0000-7000-8000-00000000b11d", timestamp: at(0), cwd },
+		...messages.map((message, index) => ({
+			type: "message",
+			id: `b11d000${index + 1}`,
+			parentId: index === 0 ? null : `b11d000${index}`,
+			timestamp: at(index + 1),
+			message,
+		})),
+	];
+	return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+}
+
+type LiveFlow = {
+	readonly id: string;
+	readonly covers: readonly UiSurfaceTarget[];
+	readonly failRedeploy: boolean;
+	readonly turns: readonly UiE2eTurn[];
+	readonly done: string;
+	readonly rows: number;
+	readonly assertTui: (screen: TuiScreen) => void;
+	readonly assertTern: (screen: TernScreen) => Promise<void>;
+};
+
+/**
+ * One flow against the loopback host, as a TUI scenario and a Tern scenario. The TUI one waits for each status on
+ * the screen; the Tern composer is no surface `plugins expect` reads, so the Tern one hands over once the turn's
+ * opening text shows and polls the composer and cards itself.
+ */
+function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
+	const shared = {
+		covers: flow.covers,
+		models: [{ id: "main" }],
+		timeoutMs: LIVE_TIMEOUT_MS,
+		fixture: (context: UiE2eFixtureContext) => startLoopbackHost(context, { ...TIMING, failRedeploy: flow.failRedeploy }),
+		provider: scripted(flow.turns, flow.done),
+		assertCommon: assertProjectTools,
+	} satisfies Partial<UiE2eScenario>;
+	return [
+		{
+			...shared,
+			id: `${flow.id}-tui`,
+			backends: ["tui"],
+			rows: flow.rows,
+			steps: [
+				{ kind: "type", text: PROMPT },
+				{ kind: "key", combo: "Enter" },
+				{ kind: "expect-text", text: STATUS_SYNC },
+				{ kind: "expect-text", text: STATUS_DEPLOY },
+				{ kind: "expect-text", text: flow.done },
+			],
+			activationMarkers: [INIT_NOTE, "Remote env init", flow.done],
+			assertTui: ({ screen }) => flow.assertTui(screen),
+		},
+		{
+			...shared,
+			id: `${flow.id}-tern`,
+			backends: ["tern"],
+			steps: [
+				{ kind: "type", text: PROMPT },
+				{ kind: "key", combo: "Enter" },
+				{ kind: "expect-text", text: INIT_NOTE },
+			],
+			activationMarkers: [INIT_NOTE],
+			assertTern: ({ screen }) => flow.assertTern(screen),
+		},
+	];
+}
+
+export default defineUiE2eSuite({
+	scenarios: [
+		...liveScenarios({
+			id: "loopback-session",
+			covers: [TOOL_CARDS, STATUS_BAR],
+			failRedeploy: false,
+			turns: SESSION_TURNS,
+			done: DONE,
+			rows: 90,
+			assertTui: assertSessionTui,
+			assertTern: assertSessionTern,
+		}),
+		...liveScenarios({
+			id: "loopback-deploy-failure",
+			covers: [TOOL_CARDS, STATUS_BAR],
+			failRedeploy: true,
+			turns: SESSION_TURNS.slice(0, 1),
+			done: DONE_FAILED,
+			rows: 50,
+			assertTui: assertFailureTui,
+			assertTern: assertFailureTern,
+		}),
+		{
+			id: "preparer-build-image-replay",
+			covers: [TOOL_CARDS],
+			models: [{ id: "main" }],
+			session: { kind: "resume", file: REPLAY_FILE },
+			async fixture(context) {
+				await writeFile(path.join(context.cwd, REPLAY_FILE), replaySession(context.cwd));
+				return undefined;
+			},
+			provider: { kind: "by-model", turns: {} },
+			steps: [{ kind: "expect-text", text: REPLAY_DONE }],
+			activationMarkers: [REPLAY_USER, REPLAY_DONE],
+			assertTui: ({ screen }) => assertReplayTui(screen),
+			assertTern: ({ screen }) => assertReplayTern(screen),
+		},
+	],
+});
