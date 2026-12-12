@@ -5,6 +5,7 @@
 	"files": {
 		"includes": [
 			"src/**/*.ts",
+			"tests/**/*.ts",
 			"omomp-shared/*.ts",
 			"omomp-shared/*.json",
 			"biome.json",

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added the shared copy of `ui-e2e.ts` from oh-my-omp/shared@d4eb741 and a dual-backend UI E2E suite, `tests/ui-e2e.suite.ts`, run locally with `bun ../shared/e2e.ts .` against a loopback build host
+
+### Fixed
+
+- In the terminal, a tool card's ✓/✘ outcome glyph and the message of a failed call without a report now show in the success or error colour instead of the plain text colour
+
 ## [0.3.3] - 2026-12-10
 
 ### Changed
