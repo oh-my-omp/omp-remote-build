@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-13
+
 ### Changed
 
 - Added the shared copy of `ui-e2e.ts` from oh-my-omp/shared@d4eb741 and a dual-backend UI E2E suite, `tests/ui-e2e.suite.ts`, run locally with `bun ../shared/e2e.ts .` against a loopback build host
