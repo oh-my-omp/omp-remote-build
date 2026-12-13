@@ -109,9 +109,9 @@ function glyph(outcome: Outcome, theme: ExtensionTheme): JSXNode {
 		case "running":
 			return element("spinner", {});
 		case "success":
-			return element("text", { text: theme.symbols.symbol("status.success"), tone: "success" });
+			return element("text", { spans: [{ t: theme.symbols.symbol("status.success"), s: "success" }] });
 		case "error":
-			return element("text", { text: theme.symbols.symbol("status.error"), tone: "error" });
+			return element("text", { spans: [{ t: theme.symbols.symbol("status.error"), s: "error" }] });
 	}
 }
 
@@ -302,7 +302,7 @@ function hooks(name: ToolName, bodyOf: BodyOf): RenderHooks {
 			if (text.length === 0) return head;
 			return element("col", {
 				gap: "xs",
-				children: [head, element("text", { text, tone: result.isError === true ? "error" : undefined, wrap: "word" })],
+				children: [head, element("text", { spans: [{ t: text, s: result.isError === true ? "error" : undefined }], wrap: "word" })],
 			});
 		},
 	};
