@@ -2,14 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { InternalUrlRouter, parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { stubExtensionApi } from "../omomp-shared/host-stub.ts";
 import { registerContainerTools } from "./container-tools.ts";
-import { type PluginToolName, TOOL_DESCRIPTIONS } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
-
-const EXPECTED_TOOLS: readonly PluginToolName[] = ["container_exec", "container_write_stdin", "remote_env_init", "remote_env_build_image"];
-
-function schemesIn(text: string): string[] {
-	return [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\//gi)].map((match) => match[0].toLowerCase());
-}
 
 beforeEach(() => {
 	InternalUrlRouter.resetForTests();
@@ -19,27 +12,8 @@ afterEach(() => {
 	InternalUrlRouter.resetForTests();
 });
 
-test("retained plugin tools inline core guidance without help:// or xd:// topics", () => {
-	const names = Object.keys(TOOL_DESCRIPTIONS) as PluginToolName[];
-	expect([...names].sort()).toEqual([...EXPECTED_TOOLS].sort());
-
-	for (const name of EXPECTED_TOOLS) {
-		const description = TOOL_DESCRIPTIONS[name];
-		for (const scheme of schemesIn(description)) {
-			expect(scheme).toBe("cterm://");
-		}
-		expect(description).not.toContain("help://");
-		expect(description).not.toContain("xd://");
-	}
-	expect(TOOL_DESCRIPTIONS.container_exec).toContain("read cterm://");
-	expect(TOOL_DESCRIPTIONS.container_exec).toContain("write cterm://<id>");
-	expect(TOOL_DESCRIPTIONS.container_exec).toContain("write cterm://<id>/kill");
-	expect(TOOL_DESCRIPTIONS.container_exec).toContain("km always exits 0");
-	expect(TOOL_DESCRIPTIONS.container_write_stdin).toContain("km always exits 0");
-});
-
 test("cterm:// registers conditionally without promptDoc and lists empty sessions", async () => {
-	const registered: Array<{ name: string; loadMode?: string; docTopics?: unknown }> = [];
+	const registered: Array<{ name: string; loadMode?: string }> = [];
 	const pi = stubExtensionApi({
 		registerTool: (tool) => {
 			registered.push(tool);
@@ -75,7 +49,6 @@ test("cterm:// registers conditionally without promptDoc and lists empty session
 	expect(registered.map((tool) => tool.name).sort()).toEqual(["container_exec", "container_write_stdin"]);
 	for (const tool of registered) {
 		expect(tool.loadMode).toBe("essential");
-		expect("docTopics" in tool).toBe(false);
 	}
 
 	const router = InternalUrlRouter.instance();

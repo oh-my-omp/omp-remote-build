@@ -32,7 +32,7 @@ import {
 	tailValue,
 } from "./report.ts";
 import type { RemoteBuildStatus } from "./status.ts";
-import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
+import { toolDescription, toolDocTopics } from "./tool-docs.ts";
 import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv, RemoteBuildConfig } from "./types.ts";
 
 const BOOTSTRAP_TIMEOUT_MS = 30 * 60_000;
@@ -301,7 +301,8 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 		loadMode: "essential" as const,
 		defaultInactive: true,
 		label: toolLabel("remote_env_init"),
-		description: TOOL_DESCRIPTIONS.remote_env_init,
+		description: toolDescription("remote_env_init"),
+		docTopics: () => toolDocTopics("remote_env_init"),
 		parameters: initSchema,
 		...reportHooks("remote_env_init"),
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
@@ -313,7 +314,7 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 			const env = await ensureEnv(ctx.cwd);
 			return reported(() => initEnvironment(pi, ctx, env, mode, signal, status), signal);
 		},
-	} satisfies ToolDefinition<typeof initSchema, ReportDetails>;
+	} satisfies ToolDefinition<typeof initSchema, ReportDetails> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(initTool));
 
 	const buildTool = {
@@ -321,7 +322,8 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 		loadMode: "essential" as const,
 		defaultInactive: true,
 		label: toolLabel("remote_env_build_image"),
-		description: TOOL_DESCRIPTIONS.remote_env_build_image,
+		description: toolDescription("remote_env_build_image"),
+		docTopics: () => toolDocTopics("remote_env_build_image"),
 		parameters: buildSchema,
 		...reportHooks("remote_env_build_image"),
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
@@ -379,6 +381,6 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 				return report;
 			}, signal);
 		},
-	} satisfies ToolDefinition<typeof buildSchema, ReportDetails>;
+	} satisfies ToolDefinition<typeof buildSchema, ReportDetails> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(buildTool));
 }

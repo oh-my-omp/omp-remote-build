@@ -24,7 +24,7 @@ import { ContainerJob } from "./container-job.ts";
 import { hostJobRegistry, type JobHost, jobHostFor } from "./host-jobs.ts";
 import { containerRunning, execTransport } from "./komodo.ts";
 import { sessionHooks, toolLabel } from "./render.ts";
-import { TOOL_DESCRIPTIONS } from "./tool-docs.ts";
+import { toolDescription, toolDocTopics } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
 
 const EXIT_NOTE =
@@ -50,17 +50,13 @@ const SPECIAL_KEY_BYTES: Readonly<Record<SpecialKey, string>> = {
 	delete: "\x1b[3~",
 };
 
-const yieldSchema = z
-	.number()
-	.int()
-	.min(250)
-	.max(30_000)
-	.optional()
-	.describe("Attachment window in milliseconds, not a command timeout; 250–30000.");
+const EXEC_YIELD_MS = 10_000;
+const WRITE_YIELD_MS = 250;
+const yieldSchema = z.number().int().min(250).max(30_000).optional();
 const sessionIdSchema = z.number().int().positive().describe("Session ID returned by container_exec, scoped to the current environment.");
 const execSchema = z.object({
 	input: verbatim(z.string().optional().describe("Optional initial shell input written verbatim (include trailing newline to execute).")),
-	yield_time_ms: yieldSchema,
+	yield_time_ms: yieldSchema.describe(`Attachment window in milliseconds, not a command timeout; 250–30000, default ${EXEC_YIELD_MS}.`),
 });
 const writeSchema = z.object({
 	session_id: sessionIdSchema,
@@ -78,7 +74,7 @@ const writeSchema = z.object({
 			"Control or navigation key (ctrl-c, ctrl-d, ctrl-z, esc, tab, up, down, left, right, backspace, delete). Mutually exclusive with raw_base64.",
 		),
 	raw_base64: z.string().optional().describe("Raw bytes encoded as base64. Mutually exclusive with text, enter, and special_key."),
-	yield_time_ms: yieldSchema,
+	yield_time_ms: yieldSchema.describe(`Attachment window in milliseconds, not a command timeout; 250–30000, default ${WRITE_YIELD_MS}.`),
 });
 
 type TransportState =
@@ -472,7 +468,8 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		loadMode: "essential" as const,
 		defaultInactive: true,
 		label: toolLabel("container_exec"),
-		description: TOOL_DESCRIPTIONS.container_exec,
+		description: toolDescription("container_exec"),
+		docTopics: () => toolDocTopics("container_exec"),
 		parameters: execSchema,
 		...sessionHooks("container_exec"),
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
@@ -499,9 +496,9 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 			if (session.failureMessage) throw new Error(`Could not open container PTY: ${session.failureMessage}`);
 			store.insert(session);
 			sendRawBytes(session, params.input !== undefined ? encoder.encode(params.input) : undefined);
-			return collectSession(session, params.yield_time_ms ?? 10_000, signal, onUpdate, store);
+			return collectSession(session, params.yield_time_ms ?? EXEC_YIELD_MS, signal, onUpdate, store);
 		},
-	} satisfies ToolDefinition<typeof execSchema>;
+	} satisfies ToolDefinition<typeof execSchema> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(execTool));
 
 	const writeTool = {
@@ -509,7 +506,8 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		loadMode: "essential" as const,
 		defaultInactive: true,
 		label: toolLabel("container_write_stdin"),
-		description: TOOL_DESCRIPTIONS.container_write_stdin,
+		description: toolDescription("container_write_stdin"),
+		docTopics: () => toolDocTopics("container_write_stdin"),
 		parameters: writeSchema,
 		...sessionHooks("container_write_stdin"),
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
@@ -518,8 +516,8 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 			const env = await ensureEnv(ctx.cwd);
 			const session = getSession(params.session_id, env);
 			sendRawBytes(session, bytes);
-			return collectSession(session, params.yield_time_ms ?? 250, signal, onUpdate, store);
+			return collectSession(session, params.yield_time_ms ?? WRITE_YIELD_MS, signal, onUpdate, store);
 		},
-	} satisfies ToolDefinition<typeof writeSchema>;
+	} satisfies ToolDefinition<typeof writeSchema> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(writeTool));
 }
