@@ -346,10 +346,110 @@ function normalizeAndValidate(toolName: string, toolCallId: unknown, parameters:
 	}
 }
 
+export const TOOL_DESCRIPTION_LIMIT = 100;
+
+export const TOPIC_INDEX_HEADER = "Topics — read the one a call needs before making it:";
+
+export type ToolDescriptionProblem =
+	| { readonly kind: "empty-body" }
+	| { readonly kind: "body-too-long"; readonly length: number }
+	| { readonly kind: "malformed-index"; readonly text: string }
+	| { readonly kind: "foreign-topic"; readonly text: string }
+	| { readonly kind: "missing-topic"; readonly topic: string }
+	| { readonly kind: "unlisted-topic"; readonly topic: string };
+
+const INDEX_LINE = /^- `help:\/\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)` — \S/;
+const INDEX_SHAPE = `a blank line, '${TOPIC_INDEX_HEADER}' and one '- \`help://<tool>/<topic>\` — <when to read>' line per topic`;
+
+function clip(text: string): string {
+	return text.replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+export function descriptionProblems(tool: string, description: string, topics?: readonly string[]): ToolDescriptionProblem[] {
+	const lines = description.trim().split("\n");
+	const header = lines.indexOf(TOPIC_INDEX_HEADER);
+	const body = (header === -1 ? lines : lines.slice(0, header)).join("\n").trim();
+	const problems: ToolDescriptionProblem[] = [];
+	const length = [...body].length;
+	if (length === 0) problems.push({ kind: "empty-body" });
+	if (length >= TOOL_DESCRIPTION_LIMIT) problems.push({ kind: "body-too-long", length });
+	const listed = new Set<string>();
+	if (header !== -1) {
+		if (header > 0 && lines[header - 1]?.trim() !== "") problems.push({ kind: "malformed-index", text: TOPIC_INDEX_HEADER });
+		const entries = lines.slice(header + 1);
+		if (entries.length === 0) problems.push({ kind: "malformed-index", text: TOPIC_INDEX_HEADER });
+		for (const entry of entries) {
+			const match = INDEX_LINE.exec(entry);
+			if (match === null) problems.push({ kind: "malformed-index", text: clip(entry) });
+			else if (match[1] !== tool) problems.push({ kind: "foreign-topic", text: clip(entry) });
+			else listed.add(match[2] ?? "");
+		}
+	}
+	if (topics === undefined) return problems;
+	const declared = new Set(topics);
+	for (const topic of listed) if (!declared.has(topic)) problems.push({ kind: "missing-topic", topic });
+	for (const topic of declared) if (!listed.has(topic)) problems.push({ kind: "unlisted-topic", topic });
+	return problems;
+}
+
+export function describeDescriptionProblem(tool: string, problem: ToolDescriptionProblem): string {
+	switch (problem.kind) {
+		case "empty-body":
+			return `the description has no body before its topic index; say in under ${TOOL_DESCRIPTION_LIMIT} characters what the tool is for`;
+		case "body-too-long":
+			return `the description body is ${problem.length} characters; keep it under ${TOOL_DESCRIPTION_LIMIT} and move the rest into help:// topics, listed after the body as ${INDEX_SHAPE}`;
+		case "malformed-index":
+			return `'${problem.text}' does not belong after the body; only ${INDEX_SHAPE} may follow it`;
+		case "foreign-topic":
+			return `the index line '${problem.text}' points to another tool's help; list only help://${tool}/<topic> lines`;
+		case "missing-topic":
+			return `the index lists help://${tool}/${problem.topic}, and docTopics() has no topic '${problem.topic}'`;
+		case "unlisted-topic":
+			return `docTopics() has the topic '${problem.topic}', and the description's index does not list help://${tool}/${problem.topic}`;
+	}
+}
+
 interface OmompToolDefinitionShape {
 	name: string;
 	parameters: unknown;
 	execute: unknown;
+}
+
+function topicsOf(definition: object): readonly string[] {
+	const docTopics: unknown = Reflect.get(definition, "docTopics");
+	if (typeof docTopics !== "function") return [];
+	const topics: unknown = docTopics.call(definition);
+	return typeof topics === "object" && topics !== null ? Object.keys(topics) : [];
+}
+
+function checkedDescription(definition: OmompToolDefinitionShape, description: unknown): unknown {
+	if (typeof description !== "string") return description;
+	const problems = descriptionProblems(definition.name, description, topicsOf(definition));
+	if (problems.length > 0) {
+		throw new Error(
+			`omompTool(${definition.name}): ${problems.map((problem) => describeDescriptionProblem(definition.name, problem)).join("; ")}`,
+		);
+	}
+	return description;
+}
+
+function descriptionDescriptor(
+	definition: OmompToolDefinitionShape,
+	declared: PropertyDescriptor | undefined,
+): PropertyDescriptor | undefined {
+	if (declared === undefined) return undefined;
+	if ("value" in declared) {
+		checkedDescription(definition, declared.value);
+		return declared;
+	}
+	const read = declared.get;
+	if (read === undefined) return declared;
+	return {
+		...declared,
+		get(this: unknown) {
+			return checkedDescription(definition, read.call(this));
+		},
+	};
 }
 
 function schemaOf(name: string, parameters: unknown): EmbeddableSchema {
@@ -363,6 +463,7 @@ export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D 
 	const descriptors = Object.getOwnPropertyDescriptors(definition);
 	const declared = descriptors.parameters;
 	if (declared !== undefined && "value" in declared) schemaOf(definition.name, declared.value);
+	const description = descriptionDescriptor(definition, descriptors.description);
 	const originalExecute = definition.execute as (toolCallId: unknown, params: unknown, ...rest: unknown[]) => unknown;
 	function execute(this: unknown, toolCallId: unknown, params: unknown, ...rest: unknown[]) {
 		const normalized = normalizeAndValidate(definition.name, toolCallId, schemaOf(definition.name, definition.parameters), params);
@@ -370,6 +471,7 @@ export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D 
 	}
 	return Object.create(Object.getPrototypeOf(definition), {
 		...descriptors,
+		...(description === undefined ? {} : { description }),
 		lenientArgValidation: { value: true, enumerable: true, writable: true, configurable: true },
 		execute: { value: execute, enumerable: true, writable: true, configurable: true },
 	}) as D;
