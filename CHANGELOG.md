@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added per-tool help:// topic indexes appended to tool descriptions
+- Added help topics for exit codes, container exec sessions, container write input, remote env lifecycle and dependencies, and remote env image candidate builds
+
+### Changed
+
+- Changed container_exec and container_write_stdin schema descriptions to state their per-tool default yield windows
+
 ## [0.3.4] - 2026-12-13
 
 ### Changed
