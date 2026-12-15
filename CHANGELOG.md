@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@cdfac9e.
 - Changed container_exec and container_write_stdin schema descriptions to state their per-tool default yield windows
 
 ## [0.3.4] - 2026-12-13
