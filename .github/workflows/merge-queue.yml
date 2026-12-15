@@ -1,0 +1,33 @@
+name: Merge Queue
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [labeled, unlabeled, closed, synchronize]
+  workflow_run:
+    workflows: [omomp-check]
+    types: [completed]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  merge-queue:
+    uses: mouriya-devops/merge-queue/.github/workflows/merge-queue.yml@main
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: read
+    with:
+      target_branch: main
+      merge_method: squash
+      require_checks: true
+      verify_patch_id: true
+    secrets:
+      merge_queue_app_id: ${{ secrets.MERGE_QUEUE_APP_ID }}
+      merge_queue_app_private_key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
