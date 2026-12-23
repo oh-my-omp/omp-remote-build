@@ -139,6 +139,9 @@ export function stubExtensionApi<Key extends keyof ExtensionAPI>(members: Pick<E
 		get unregisterProvider() {
 			return take("unregisterProvider");
 		},
+		get supportsCatalogRule() {
+			return take("supportsCatalogRule");
+		},
 		get events() {
 			return take("events");
 		},

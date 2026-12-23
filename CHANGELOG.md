@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@781c9e3.
 - Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@cdfac9e.
 - Changed container_exec and container_write_stdin schema descriptions to state their per-tool default yield windows
 
