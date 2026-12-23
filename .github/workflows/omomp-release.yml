@@ -16,11 +16,19 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/create-github-app-token@main
+        id: app
+        with:
+          app-id: ${{ secrets.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - uses: actions/checkout@main
         with:
           ref: main
           fetch-depth: 0
           path: repository
+          token: ${{ steps.app.outputs.token }}
 
       - uses: actions/checkout@main
         with:
