@@ -28,6 +28,7 @@ export type LoopbackTiming = {
 	readonly deployMs: number;
 	/** Whether every `Deploy` after the first one completes unsuccessfully. */
 	readonly failRedeploy: boolean;
+	readonly containerState?: () => Promise<void>;
 };
 
 const RequestSchema = z.object({ type: z.string(), params: z.record(z.string(), z.unknown()) });
@@ -104,7 +105,9 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 						success: !(timing.failRedeploy && deploys > 1),
 					};
 					updates.set(update.id, update);
-					return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
+					if (timing.deployMs > 0) return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
+					deployment.deployed = update.success;
+					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetUpdate": {
 					const update = updates.get(UpdateIdParams.parse(params).id);
@@ -114,6 +117,7 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetDeploymentContainer": {
+					await timing.containerState?.();
 					const key = DeploymentParams.parse(params).deployment;
 					const deployment = find(key);
 					if (deployment === undefined) return absent(key);

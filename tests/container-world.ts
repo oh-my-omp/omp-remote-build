@@ -1,0 +1,287 @@
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { AgentToolResult, ExtensionAgentIdentity, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
+import { BUILTIN_TOOLS, Settings, type ToolSession } from "@oh-my-pi/pi-coding-agent";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import type { ExtensionRuntime as RuntimeActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { stubExtensionContext } from "../omomp-shared/host-stub.ts";
+import { loadConfig } from "../src/config.ts";
+import { registerContainerTools } from "../src/container-tools.ts";
+import { envContainerSpec, envIdFor } from "../src/environment.ts";
+import { loadHost } from "../src/host.ts";
+import remoteBuild from "../src/index.ts";
+import { ensureContainer } from "../src/komodo.ts";
+import type { PreparedEnv } from "../src/types.ts";
+import { LOOPBACK_IMAGE, startLoopbackHost } from "./loopback-host.ts";
+
+export const TERMINAL_ID = /^[0-9a-f]{16}$/;
+
+export interface HeldPreparation {
+	readonly reached: Promise<void>;
+	release(): void;
+}
+
+export interface ContainerWorld {
+	readonly root: string;
+	readonly cwd: string;
+	readonly ensureEnv: (cwd: string) => Promise<PreparedEnv>;
+	addWorktree(name: string): Promise<string>;
+	holdPreparation(): HeldPreparation;
+	dispose(): Promise<void>;
+}
+
+function hostEnv(): Record<string, string> {
+	return Object.fromEntries(Object.entries(process.env).flatMap(([key, value]) => (value === undefined ? [] : [[key, value]])));
+}
+
+export async function openWorld(): Promise<ContainerWorld> {
+	const root = await realpath(await mkdtemp(path.join(tmpdir(), "rb-container-")));
+	const cwd = path.join(root, "worktree");
+	const agentDir = path.join(root, "agent");
+	await mkdir(agentDir);
+	let gate: { readonly reached: () => void; readonly open: Promise<void> } | undefined;
+	const loopback = await startLoopbackHost(
+		{ backend: "tui", cwd, homeDir: root, agentDir, providerBaseUrl: "", observeUrl: "", env: hostEnv() },
+		{
+			flushMs: 0,
+			deployMs: 0,
+			failRedeploy: false,
+			containerState: async () => {
+				gate?.reached();
+				await gate?.open;
+			},
+		},
+	);
+	const restoreDirs = __saveDirsForTests();
+	setAgentDir(agentDir);
+	const deployed = new Map<string, Promise<PreparedEnv>>();
+	const deploy = async (worktree: string): Promise<PreparedEnv> => {
+		const [host, config] = await Promise.all([loadHost(), loadConfig(worktree)]);
+		if (config === undefined) throw new Error(`${worktree} is not a remote-build project`);
+		const id = envIdFor(worktree);
+		const env: PreparedEnv = {
+			id,
+			root: worktree,
+			remotePath: `${host.remoteRoot}/${id}`,
+			mutagenSession: "",
+			container: `rb-${id}`,
+			config,
+			host,
+		};
+		await ensureContainer(host, envContainerSpec(env, LOOPBACK_IMAGE), "ensure");
+		return env;
+	};
+	return {
+		root,
+		cwd,
+		ensureEnv: (worktree) => {
+			const env = deployed.get(worktree) ?? deploy(worktree);
+			deployed.set(worktree, env);
+			return env;
+		},
+		addWorktree: async (name) => {
+			const added = path.join(root, name);
+			const child = Bun.spawn(["git", "-C", path.join(root, "project"), "worktree", "add", "--quiet", "-b", name, added], {
+				stderr: "pipe",
+			});
+			if ((await child.exited) !== 0) throw new Error(await new Response(child.stderr).text());
+			return added;
+		},
+		holdPreparation: () => {
+			const reached = Promise.withResolvers<void>();
+			const open = Promise.withResolvers<void>();
+			gate = { reached: reached.resolve, open: open.promise };
+			return {
+				reached: reached.promise,
+				release: () => {
+					gate = undefined;
+					open.resolve();
+				},
+			};
+		},
+		dispose: async () => {
+			restoreDirs();
+			await loopback.cleanup?.();
+			await rm(root, { recursive: true, force: true });
+		},
+	};
+}
+
+export function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await condition()) return true;
+		await Bun.sleep(20);
+	}
+	return condition();
+}
+
+export const gone = (pid: number): Promise<boolean> => waitFor(() => !alive(pid), 5_000);
+
+export function clientPids(): number[] {
+	const listed = Bun.spawnSync(["ps", "-axo", "pid=,ppid=,command="]).stdout.toString();
+	return listed.split("\n").flatMap((line) => {
+		const match = /^\s*(\d+)\s+(\d+)\s+\/bin\/sh -i$/.exec(line.trimEnd());
+		return match !== null && Number(match[2]) === process.pid ? [Number(match[1])] : [];
+	});
+}
+
+export function textOf(result: AgentToolResult<unknown>): string {
+	return result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+}
+
+export function field(text: string, name: string): string | undefined {
+	return new RegExp(`(?:^|\\s)${name}: (\\S+)`, "m").exec(text)?.[1];
+}
+
+export function idOf(result: AgentToolResult<unknown>): string {
+	const id = field(textOf(result), "job_id");
+	if (id === undefined) throw new Error(`the result has no job_id:\n${textOf(result)}`);
+	return id;
+}
+
+export const MAIN_AGENT: ExtensionAgentIdentity = { kind: "main", id: "Main", name: "main", depth: 0 };
+
+export function subagent(id: string): ExtensionAgentIdentity {
+	return { kind: "sub", id, name: "task", depth: 1, parentId: MAIN_AGENT.id };
+}
+
+export interface OpenedSession {
+	readonly result: AgentToolResult<unknown>;
+	readonly pid: number;
+}
+
+export interface PluginInstance {
+	readonly jobs: AsyncJobManager;
+	readonly sessionManager: SessionManager;
+	readonly notices: string[];
+	emit(event: ExtensionEvent): Promise<void>;
+	exec(params?: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<AgentToolResult<unknown>>;
+	open(params?: Readonly<Record<string, unknown>>): Promise<OpenedSession>;
+	write(params: Readonly<Record<string, unknown>>): Promise<AgentToolResult<unknown>>;
+	readUrl(url: string): Promise<string>;
+	writeUrl(url: string, content: string): Promise<AgentToolResult<unknown>>;
+	close(): Promise<void>;
+}
+
+export interface PluginOptions {
+	readonly cwd?: string;
+	readonly agent?: ExtensionAgentIdentity;
+	readonly jobs?: AsyncJobManager;
+	readonly sessionManager?: SessionManager;
+}
+
+export async function startPlugin(world: ContainerWorld, options: PluginOptions = {}): Promise<PluginInstance> {
+	const cwd = options.cwd ?? world.cwd;
+	const agent = options.agent ?? MAIN_AGENT;
+	const jobs = options.jobs ?? new AsyncJobManager({ maxRunningJobs: 100, retentionMs: 60_000 });
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory(cwd);
+	const registry = AgentRegistry.global();
+	const ref = registry.register({
+		id: agent.id,
+		displayName: agent.name,
+		kind: agent.kind,
+		parentId: agent.parentId,
+		// SAFETY: the plugin and the registry read only these members of a session that is never messaged.
+		session: { sessionManager, asyncJobManager: jobs, runStartedAt: Date.now() } as unknown as AgentSessionHandle,
+		status: "running",
+	});
+	const runtime: RuntimeActions = new ExtensionRuntime();
+	let active = ["read"];
+	runtime.getActiveTools = () => active;
+	runtime.setActiveTools = async (names) => {
+		active = [...names];
+	};
+	runtime.getAllTools = () => [];
+	const events = new EventBus();
+	const entry = await loadExtensionFromFactory(remoteBuild, cwd, events, runtime, "omp-remote-build");
+	const tools = await loadExtensionFromFactory(
+		(pi) => registerContainerTools(pi, world.ensureEnv),
+		cwd,
+		events,
+		runtime,
+		"container-tools",
+	);
+	const notices: string[] = [];
+	const context: ExtensionContext = stubExtensionContext({
+		ui: Object.assign(
+			createNoOpUIContext(() => false),
+			{ notify: (message: string) => notices.push(message) },
+		),
+		hasUI: false,
+		cwd,
+		sessionManager,
+		agent,
+		model: undefined,
+	});
+	const toolSession: ToolSession = {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => sessionManager.getSessionFile() ?? null,
+		getSessionSpawns: () => null,
+		getArtifactsDir: () => sessionManager.getArtifactsDir(),
+		getAgentId: () => agent.id,
+		settings: Settings.isolated({}),
+	};
+	let calls = 0;
+	const emit = async (event: ExtensionEvent): Promise<void> => {
+		for (const extension of [entry, tools]) {
+			for (const handler of extension.handlers.get(event.type) ?? []) await handler(event, context);
+		}
+	};
+	const execute = async (name: string, params: unknown, signal?: AbortSignal): Promise<AgentToolResult<unknown>> => {
+		const tool = tools.tools.get(name);
+		if (tool === undefined) throw new Error(`the plugin registered no ${name}`);
+		return tool.definition.execute(`call-${++calls}`, params, signal, undefined, context);
+	};
+	const exec: PluginInstance["exec"] = (params = {}, signal) => execute("container_exec", { yield_time_ms: 250, ...params }, signal);
+	await emit({ type: "session_start" });
+	return {
+		jobs,
+		sessionManager,
+		notices,
+		emit,
+		exec,
+		open: async (params) => {
+			const before = new Set(clientPids());
+			const result = await exec(params);
+			const [pid, ...others] = clientPids().filter((candidate) => !before.has(candidate));
+			if (pid === undefined || others.length > 0)
+				throw new Error(`container_exec started ${others.length + (pid === undefined ? 0 : 1)} clients`);
+			return { result, pid };
+		},
+		write: (params) => execute("container_write_stdin", params),
+		readUrl: async (url) => {
+			const read = await BUILTIN_TOOLS.read(toolSession);
+			if (read === null) throw new Error("omp has no read tool");
+			return textOf(await read.execute(`read-${++calls}`, { path: url }));
+		},
+		writeUrl: async (url, content) => {
+			const write = await BUILTIN_TOOLS.write(toolSession);
+			if (write === null) throw new Error("omp has no write tool");
+			return write.execute(`write-${++calls}`, { path: url, content });
+		},
+		close: async () => {
+			await emit({ type: "session_shutdown" });
+			await jobs.dispose({ timeoutMs: 1_000 });
+			registry.unregister(agent.id, ref);
+		},
+	};
+}

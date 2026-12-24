@@ -44,7 +44,7 @@ function oneLine(text: string): string {
 const execArgsSchema = z.object({ input: z.string().optional() });
 
 const writeArgsSchema = z.object({
-	session_id: z.number().optional(),
+	job_id: z.string().optional(),
 	text: z.string().optional(),
 	special_key: z.string().optional(),
 	enter: z.boolean().optional(),
@@ -65,7 +65,7 @@ function writeSummary(args: unknown): readonly string[] {
 	if (!parsed.success) return [];
 	const view = parsed.data;
 	const parts: string[] = [];
-	if (view.session_id !== undefined) parts.push(tr(`session ${view.session_id}`, `会话 ${view.session_id}`));
+	if (view.job_id !== undefined) parts.push(tr(`session ${view.job_id}`, `会话 ${view.job_id}`));
 	if (view.text !== undefined) parts.push(view.text);
 	if (view.special_key !== undefined) parts.push(view.special_key);
 	if (view.enter === true) parts.push(tr("enter", "回车"));
@@ -126,9 +126,9 @@ function headRow(name: ToolName, args: unknown, outcome: Outcome, theme: Extensi
 }
 
 const sessionViewSchema = z.object({
-	session_id: z.number(),
+	job_id: z.string(),
 	output: z.string(),
-	log_path: z.string(),
+	log_path: z.string().optional(),
 	failure_message: z.string().nullable(),
 	transport: z.union([
 		z.object({ status: z.literal("running") }),
@@ -160,11 +160,9 @@ function sessionBody(view: SessionView, options: ToolRenderResultOptions): JSXNo
 			}),
 		);
 	}
-	const items: KvItem[] = [
-		{ k: tr("session", "会话"), v: String(view.session_id) },
-		{ k: tr("log", "日志"), v: clean(view.log_path) },
-		{ k: tr("transport", "传输"), v: transportText(view) },
-	];
+	const items: KvItem[] = [{ k: tr("session", "会话"), v: clean(view.job_id) }];
+	if (view.log_path !== undefined) items.push({ k: tr("log", "日志"), v: clean(view.log_path) });
+	items.push({ k: tr("transport", "传输"), v: transportText(view) });
 	if (view.failure_message !== null) items.push({ k: tr("failure", "失败"), v: [{ t: clean(view.failure_message), s: "error" }] });
 	children.push(element("kv", { items }));
 	return element("col", { gap: "xs", children });

@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the `cterm://` address. Container sessions are listed, read, written and ended through `term://`, together with local terminals: `read term://`, `read term://<job_id>`, `write term://<job_id>` and `write term://<job_id>/kill`
+- Replaced `session_id` with `job_id` in `container_write_stdin` and in the results of both container tools. It is a random string instead of a number, is never reused and never matches a local terminal's id; results also carry the session's `terminal_url`
+- A container session ends with the run of the agent that opened it: each time a subagent hands over a result, when it fails or is stopped, when it only answers a message, and when the main agent's conversation ends, is switched or is branched. An open session no longer outlives its subagent and is no longer passed to the parent agent
+- Only the agent that opened a container session can send it input or end it. An unknown id, a closed session and another agent's session each get an error of their own; every agent of the conversation can still read it
+- With 64 container sessions open, `container_exec` is refused instead of ending an older session
+- This release needs an omp-actual-terminal release whose terminals belong to the agent that opened them; update both plugins together
+
+### Added
+
+- A container session's history and final screen are kept with the conversation and stay readable at its `term://` address after it closes and after the conversation is resumed; without a session file (`--no-session`) they are readable until omp quits
+
+### Changed
+
+- omp's task list shows every container session under the main agent, and an open session never delays the result of the subagent that opened it
+- A container session closes as soon as its `km` client exits; its final screen is in the result of the call that saw the exit and at its `term://` address, and polling it afterwards is an error
+
+### Fixed
+
+- A `container_exec` call that is cancelled, or whose agent's run ends, while it is still preparing no longer opens a container session
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

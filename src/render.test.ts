@@ -89,16 +89,19 @@ function strings(value: unknown): string[] {
 	return nodesIn(value).flatMap((node) => JSON.stringify(node.props()).match(/"(?:[^"\\]|\\.)*"/g) ?? []);
 }
 
+const JOB_ID = "00c0de0000000003";
+
 function sessionResult(output: string, transport: unknown): AgentToolResult<unknown> {
 	return {
 		content: [
 			{
 				type: "text",
-				text: `[running] session_id: 3\nlog_path: /tmp/c.log\nnote: km always exits 0\n---\n${output}`,
+				text: `[running] job_id: ${JOB_ID}\nterminal_url: term://${JOB_ID}\nlog_path: /tmp/c.log\nnote: km always exits 0\n---\n${output}`,
 			},
 		],
 		details: {
-			session_id: 3,
+			job_id: JOB_ID,
+			terminal_url: `term://${JOB_ID}`,
 			transport,
 			output,
 			log_path: "/tmp/c.log",
@@ -144,12 +147,12 @@ test("in Tern a container_exec card body is the container screen as ansi plus se
 	const [screen, fields] = body.children();
 	expect(propsOf(screen!, "ansi")).toMatchObject({ text: "exec-42\n$ ", follow: false, preview: { lines: 8 } });
 	expect(propsOf(fields!, "kv").items).toEqual([
-		{ k: "session", v: "3" },
+		{ k: "session", v: JOB_ID },
 		{ k: "log", v: "/tmp/c.log" },
 		{ k: "transport", v: "running" },
 	]);
 	const shown = strings(body).join(" ");
-	for (const marker of ["[running]", "note:", "---", "session_id:"]) expect(shown).not.toContain(marker);
+	for (const marker of ["[running]", "note:", "---", "job_id:"]) expect(shown).not.toContain(marker);
 });
 
 test("in the terminal a container card starts with a head row: status glyph, label, then the most informative argument", () => {
@@ -169,11 +172,11 @@ test("in the terminal a container card starts with a head row: status glyph, lab
 
 test("a streaming container update follows the screen tail under a spinner; an expanded card has no preview clamp", () => {
 	const write = tool("container_write_stdin");
-	const args = { session_id: 3, text: "echo hi", enter: true };
+	const args = { job_id: JOB_ID, text: "echo hi", enter: true };
 	const partial = only(write.renderResult?.(sessionResult("hi", { status: "running" }), { expanded: false, isPartial: true }, theme, args));
 	const [head, body] = partial.children();
 	expect(head!.children()[0]!.kind).toBe("spinner");
-	expect(propsOf(head!.children()[2]!, "text").spans).toEqual([{ t: "session 3 · echo hi · enter", s: "muted" }]);
+	expect(propsOf(head!.children()[2]!, "text").spans).toEqual([{ t: `session ${JOB_ID} · echo hi · enter`, s: "muted" }]);
 	expect(propsOf(body!.children()[0]!, "ansi")).toMatchObject({ follow: true });
 
 	setNativeRenderingForTest(true);

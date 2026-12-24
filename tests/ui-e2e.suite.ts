@@ -7,9 +7,11 @@ import {
 	type TernMatchedElement,
 	type TernScreen,
 	type TernTreeNode,
+	type TernVerifyContext,
 	type TuiCellStyle,
 	type TuiScreen,
 	type TuiTextMatch,
+	type TuiVerifyContext,
 	ternStyleKey,
 	ternStylesDiffer,
 	tuiColorKey,
@@ -53,22 +55,66 @@ const REPLAY_FIELDS: readonly ReportField[] = [
 	field("candidate", lineValue("this Dockerfile and bootstrap are published when your final report has result: success")),
 ];
 
-const SESSION_TURNS: readonly UiE2eTurn[] = [
+const SESSION_OPEN_TURNS: readonly UiE2eTurn[] = [
 	{ text: INIT_NOTE, calls: [{ name: "remote_env_init", arguments: {} }] },
 	{ calls: [{ name: "container_exec", arguments: { input: "echo ui-e2e-$((6*7))\n", yield_time_ms: 1_500 } }] },
-	{ calls: [{ name: "container_write_stdin", arguments: { session_id: 1, text: "exit", enter: true, yield_time_ms: 2_000 } }] },
-	{ calls: [{ name: "container_write_stdin", arguments: { session_id: 1, text: "pwd", enter: true } }] },
 ];
+const SESSION_TOOL_ROWS = 4;
+const JOB_ID = /^\[[^\]]+\] job_id: (\S+)$/m;
+
+type WireMessage = { readonly role: string; readonly text: string };
+
+function partText(part: unknown): string {
+	if (typeof part === "string") return part;
+	if (typeof part === "object" && part !== null && "text" in part && typeof part.text === "string") return part.text;
+	return "";
+}
+
+function wireMessages(request: UiE2eRequest | undefined): readonly WireMessage[] {
+	return (request?.messages ?? []).map((message) => {
+		if (typeof message !== "object" || message === null) return { role: "", text: "" };
+		const role = "role" in message && typeof message.role === "string" ? message.role : "";
+		const content = "content" in message ? message.content : undefined;
+		return { role, text: Array.isArray(content) ? content.map(partText).join("") : partText(content) };
+	});
+}
+
+function toolResults(request: UiE2eRequest | undefined): readonly string[] {
+	return wireMessages(request).flatMap((message) => (message.role === "tool" ? [message.text] : []));
+}
+
+function jobIdOf(request: UiE2eRequest | undefined): string {
+	for (const text of toolResults(request)) {
+		const id = JOB_ID.exec(text)?.[1];
+		if (id !== undefined) return id;
+	}
+	assert.fail("no container tool result reported a job_id");
+}
+
+function sessionTurn(request: UiE2eRequest): UiE2eTurn | undefined {
+	const results = toolResults(request);
+	if (results.length < SESSION_OPEN_TURNS.length) return SESSION_OPEN_TURNS[results.length];
+	const jobId = jobIdOf(request);
+	switch (results.length) {
+		case 2:
+			return { calls: [{ name: "container_write_stdin", arguments: { job_id: jobId, text: "exit", enter: true, yield_time_ms: 2_000 } }] };
+		case 3:
+			return { calls: [{ name: "container_write_stdin", arguments: { job_id: jobId, text: "pwd", enter: true } }] };
+		default:
+			return undefined;
+	}
+}
+
+function sessionScripted(last: string): UiE2eProviderScript {
+	return { kind: "dynamic", reply: (request) => sessionTurn(request) ?? { text: last } };
+}
 
 /** Answers each request with the turn for the number of tool results it carries, then with `last`. */
 function scripted(turns: readonly UiE2eTurn[], last: string): UiE2eProviderScript {
 	return {
 		kind: "dynamic",
 		reply(request: UiE2eRequest) {
-			const results = request.messages.filter(
-				(message) => typeof message === "object" && message !== null && "role" in message && message.role === "tool",
-			).length;
-			return turns[results] ?? { text: last };
+			return turns[toolResults(request).length] ?? { text: last };
 		},
 	};
 }
@@ -136,7 +182,9 @@ function assertStatusCleared(screen: TuiScreen): void {
 	assert.equal(screen.findText(STATUS_PREFIX).length, 0, `the remote-build status outlived the init call\n${screen.dumpAnnotated()}`);
 }
 
-function assertSessionTui(screen: TuiScreen): void {
+function assertSessionTui(ctx: TuiVerifyContext): void {
+	const { screen } = ctx;
+	const jobId = jobIdOf(ctx.requests.at(-1));
 	assertStatusCleared(screen);
 	const note = below(screen, INIT_NOTE, -1);
 
@@ -151,16 +199,19 @@ function assertSessionTui(screen: TuiScreen): void {
 	const exec = headRow(screen, "Container exec", "echo ui-e2e-$((6*7))", init.label.row);
 	const output = screen.findText(EXEC_OUTPUT).find((match) => match.row > exec.label.row && match.lineText.trim() === EXEC_OUTPUT);
 	assert.ok(output !== undefined, `the container_exec body does not show the container output line\n${screen.dumpAnnotated()}`);
-	kvRow(screen, "session", "1", output.row);
+	kvRow(screen, "session", jobId, output.row);
 	const running = kvRow(screen, "transport", "running", output.row);
 	assertTone(exec.glyph, ready.value.dominantStyle, "container_exec");
 
-	const exited = headRow(screen, "Container stdin", "session 1 · exit · enter", running.value.row);
+	const exited = headRow(screen, "Container stdin", `session ${jobId} · exit · enter`, running.value.row);
 	assertTone(exited.glyph, ready.value.dominantStyle, "container_write_stdin exit");
 	const closed = kvRow(screen, "transport", "exited (km 0)", exited.label.row);
 
-	const refused = headRow(screen, "Container stdin", "session 1 · pwd · enter", closed.value.row);
-	const message = below(screen, "Unknown container session 1", refused.label.row);
+	const refused = headRow(screen, "Container stdin", `session ${jobId} · pwd · enter`, closed.value.row);
+	const refusal = `terminal_closed: Terminal ${jobId} is closed and takes no more operations; read term://${jobId} for its record.`;
+	const message = below(screen, `terminal_closed: Terminal ${jobId}`, refused.label.row);
+	const shown = screen.lines.slice(message.row).join("").replace(/\s+/g, "");
+	assert.ok(shown.includes(refusal.replace(/\s+/g, "")), `the refusal does not read ${JSON.stringify(refusal)}\n${screen.dumpAnnotated()}`);
 	assert.notEqual(
 		tuiColorKey(message.dominantStyle.fg),
 		tuiColorKey(ready.value.dominantStyle.fg),
@@ -170,7 +221,8 @@ function assertSessionTui(screen: TuiScreen): void {
 	below(screen, DONE, message.row);
 }
 
-function assertFailureTui(screen: TuiScreen): void {
+function assertFailureTui(ctx: TuiVerifyContext): void {
+	const { screen } = ctx;
 	assertStatusCleared(screen);
 	const init = headRow(screen, "Remote env init", undefined, below(screen, INIT_NOTE, -1).row);
 	const failed = kvRow(screen, "status", "failed", init.label.row);
@@ -182,7 +234,8 @@ function assertFailureTui(screen: TuiScreen): void {
 	below(screen, DONE_FAILED, error.value.row);
 }
 
-function assertReplayTui(screen: TuiScreen): void {
+function assertReplayTui(ctx: TuiVerifyContext): void {
+	const { screen } = ctx;
 	const build = headRow(screen, "Remote env build image", "no bootstrap", below(screen, REPLAY_USER, -1).row);
 	assert.notEqual(build.glyph.fg.kind, "default", "the remote_env_build_image outcome glyph has no colour");
 	const image = kvRow(screen, "image", `${REPLAY_IMAGE} built`, build.label.row);
@@ -388,19 +441,21 @@ function assertScreenBlock(card: TernCard, title: string): void {
 	assert.ok(session !== undefined && block.rect[1] < session.rect[1], `${title}: the container screen is not above the session fields`);
 }
 
-async function assertSessionTern(screen: TernScreen): Promise<void> {
+async function assertSessionTern(ctx: TernVerifyContext): Promise<void> {
+	const { screen } = ctx;
 	assert.deepEqual(
 		await watchStatus(screen, DONE),
 		[STATUS_SYNC, STATUS_DEPLOY],
 		"the remote-build status did not step from sync to deploy",
 	);
-	await settle(screen, DONE, SESSION_TURNS.length);
+	await settle(screen, DONE, SESSION_TOOL_ROWS);
+	const jobId = jobIdOf(ctx.requests.at(-1));
 	const exec = await openCard(screen, 1, "Container exec", "st-done", ["session", "transport"]);
-	assertKv(exec, "Container exec", { session: "1", transport: "running" });
+	assertKv(exec, "Container exec", { session: jobId, transport: "running" });
 	assertScreenBlock(exec, "Container exec");
 	await toggleCard(screen, 1, "Container exec", false);
 	const exited = await openCard(screen, 2, "Container stdin", "st-done", ["session", "transport"]);
-	assertKv(exited, "Container stdin", { session: "1", transport: "exited (km 0)" });
+	assertKv(exited, "Container stdin", { session: jobId, transport: "exited (km 0)" });
 	assertScreenBlock(exited, "Container stdin");
 	await toggleCard(screen, 2, "Container stdin", false);
 	const refused = await openCard(screen, 3, "Container stdin", "st-error", []);
@@ -417,7 +472,8 @@ async function assertSessionTern(screen: TernScreen): Promise<void> {
 	await assertToned(screen, "status", "ready", "sf-t-success");
 }
 
-async function assertFailureTern(screen: TernScreen): Promise<void> {
+async function assertFailureTern(ctx: TernVerifyContext): Promise<void> {
+	const { screen } = ctx;
 	assert.deepEqual(
 		await watchStatus(screen, DONE_FAILED),
 		[STATUS_SYNC, STATUS_DEPLOY],
@@ -431,7 +487,8 @@ async function assertFailureTern(screen: TernScreen): Promise<void> {
 	assert.equal(error.computed.color, failed.computed.color, "the error line is not in the error tone");
 }
 
-async function assertReplayTern(screen: TernScreen): Promise<void> {
+async function assertReplayTern(ctx: TernVerifyContext): Promise<void> {
+	const { screen } = ctx;
 	await settle(screen, REPLAY_DONE, 1);
 	const card = await openCard(screen, 0, "Remote env build image", "st-done", ["image", "bootstrap", "candidate"]);
 	assertKv(card, "Remote env build image", { image: `${REPLAY_IMAGE} built`, bootstrap: "none", candidate: "result: success" });
@@ -508,11 +565,11 @@ type LiveFlow = {
 	readonly id: string;
 	readonly covers: readonly UiSurfaceTarget[];
 	readonly failRedeploy: boolean;
-	readonly turns: readonly UiE2eTurn[];
+	readonly provider: UiE2eProviderScript;
 	readonly done: string;
 	readonly rows: number;
-	readonly assertTui: (screen: TuiScreen) => void;
-	readonly assertTern: (screen: TernScreen) => Promise<void>;
+	readonly assertTui: (ctx: TuiVerifyContext) => void;
+	readonly assertTern: (ctx: TernVerifyContext) => Promise<void>;
 };
 
 /**
@@ -526,7 +583,7 @@ function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
 		models: [{ id: "main" }],
 		timeoutMs: LIVE_TIMEOUT_MS,
 		fixture: (context: UiE2eFixtureContext) => startLoopbackHost(context, { ...TIMING, failRedeploy: flow.failRedeploy }),
-		provider: scripted(flow.turns, flow.done),
+		provider: flow.provider,
 		assertCommon: assertProjectTools,
 	} satisfies Partial<UiE2eScenario>;
 	return [
@@ -543,7 +600,7 @@ function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
 				{ kind: "expect-text", text: flow.done },
 			],
 			activationMarkers: [INIT_NOTE, "Remote env init", flow.done],
-			assertTui: ({ screen }) => flow.assertTui(screen),
+			assertTui: flow.assertTui,
 		},
 		{
 			...shared,
@@ -555,7 +612,7 @@ function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
 				{ kind: "expect-text", text: INIT_NOTE },
 			],
 			activationMarkers: [INIT_NOTE],
-			assertTern: ({ screen }) => flow.assertTern(screen),
+			assertTern: flow.assertTern,
 		},
 	];
 }
@@ -566,7 +623,7 @@ export default defineUiE2eSuite({
 			id: "loopback-session",
 			covers: [TOOL_CARDS, STATUS_BAR],
 			failRedeploy: false,
-			turns: SESSION_TURNS,
+			provider: sessionScripted(DONE),
 			done: DONE,
 			rows: 90,
 			assertTui: assertSessionTui,
@@ -576,7 +633,7 @@ export default defineUiE2eSuite({
 			id: "loopback-deploy-failure",
 			covers: [TOOL_CARDS, STATUS_BAR],
 			failRedeploy: true,
-			turns: SESSION_TURNS.slice(0, 1),
+			provider: scripted(SESSION_OPEN_TURNS.slice(0, 1), DONE_FAILED),
 			done: DONE_FAILED,
 			rows: 50,
 			assertTui: assertFailureTui,
@@ -594,8 +651,8 @@ export default defineUiE2eSuite({
 			provider: { kind: "by-model", turns: {} },
 			steps: [{ kind: "expect-text", text: REPLAY_DONE }],
 			activationMarkers: [REPLAY_USER, REPLAY_DONE],
-			assertTui: ({ screen }) => assertReplayTui(screen),
-			assertTern: ({ screen }) => assertReplayTern(screen),
+			assertTui: assertReplayTui,
+			assertTern: assertReplayTern,
 		},
 	],
 });

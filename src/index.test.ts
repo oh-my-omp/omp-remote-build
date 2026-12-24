@@ -7,6 +7,7 @@ import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/ext
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { initializeTerminalUrls } from "omp-actual-terminal/src/terminal-url.ts";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { CONFIG_PATH } from "./config.ts";
 import remoteBuild from "./index.ts";
@@ -231,6 +232,8 @@ test("a session in a remote-build checkout enables the container tools and the i
 		await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, harness);
 		expect(harness.notices).toEqual([]);
 		verdicts.push([label, ownActive(plugin)]);
+		expect(InternalUrlRouter.instance().getHandler("term") !== undefined).toBe(ownActive(plugin).length > 0);
+		InternalUrlRouter.resetForTests();
 	}
 	expect(verdicts).toEqual([
 		["main checkout", OWN_TOOLS],
@@ -254,6 +257,16 @@ async function withoutHostConfig(body: (hostConfig: string) => Promise<void>): P
 		rmSync(agentDir, { recursive: true, force: true });
 	}
 }
+
+test("a term:// handler another extension registered stays when the session enters a project", async () => {
+	await initializeTerminalUrls();
+	const held = InternalUrlRouter.instance().getHandler("term");
+	expect(held).toBeDefined();
+	const plugin = loadPlugin();
+	await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, context(worktree));
+	await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, context(worktree));
+	expect(InternalUrlRouter.instance().getHandler("term")).toBe(held);
+});
 
 test("/worktree inside a project is refused with an error when the build host check fails", async () => {
 	await withoutHostConfig(async (hostConfig) => {

@@ -1,27 +1,21 @@
+import { constants } from "node:os";
+import { resolve } from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
-import type { AgentToolResult, AgentToolUpdateCallback, ExtensionAPI, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
-import {
-	type InternalResource,
-	type InternalUrl,
-	InternalUrlRouter,
-	type InternalWriteResult,
-	type ProtocolHandler,
-	type ResolveContext,
-	type SchemeSpec,
-	type WriteContext,
-} from "@oh-my-pi/pi-coding-agent/internal-urls";
+import type { AgentToolResult, AgentToolUpdateCallback, ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { loadAgentHost, watchRun } from "omp-actual-terminal/src/agent-run.ts";
 import type { CollectResult } from "omp-actual-terminal/src/collect.ts";
-import { waitForExitOrDeadline } from "omp-actual-terminal/src/long-wait.ts";
 import { sanitizeOutputText } from "omp-actual-terminal/src/output-safety.ts";
 import { requireBunRuntime } from "omp-actual-terminal/src/pty.ts";
-import { ExecSession } from "omp-actual-terminal/src/session.ts";
-import { SessionStore } from "omp-actual-terminal/src/session-store.ts";
+import type { ExecSession } from "omp-actual-terminal/src/session.ts";
+import { type RecordPlace, recordPlace } from "omp-actual-terminal/src/terminal-record.ts";
+import { closedTerminal, openTerminal, refusedTerminal, type TerminalOperations } from "omp-actual-terminal/src/terminal-resource.ts";
+import { initializeTerminalUrls } from "omp-actual-terminal/src/terminal-url.ts";
 import { tr } from "../omomp-shared/i18n.ts";
-import { registerInternalScheme } from "../omomp-shared/internal-url.ts";
 import { omompTool, verbatim } from "../omomp-shared/tool-entry.ts";
-import { ContainerJob } from "./container-job.ts";
-import { hostJobRegistry, type JobHost, jobHostFor } from "./host-jobs.ts";
+import { ContainerSessions, type SessionsEnd } from "./container-sessions.ts";
+import { hostJobRegistry, jobHostFor } from "./host-jobs.ts";
 import { containerRunning, execTransport } from "./komodo.ts";
 import { sessionHooks, toolLabel } from "./render.ts";
 import { toolDescription, toolDocTopics } from "./tool-docs.ts";
@@ -30,7 +24,6 @@ import type { PreparedEnv } from "./types.ts";
 const EXIT_NOTE =
 	"km always exits 0; this is only the local transport's exit code. Read command exit codes from the container shell output, e.g. echo $? immediately after the command.";
 const encoder = new TextEncoder();
-const ctermHandlerBrand = Symbol.for("omp-remote-build.cterm-handler");
 
 const SPECIAL_KEYS = ["ctrl-c", "ctrl-d", "ctrl-z", "esc", "tab", "up", "down", "left", "right", "backspace", "delete"] as const;
 
@@ -53,13 +46,12 @@ const SPECIAL_KEY_BYTES: Readonly<Record<SpecialKey, string>> = {
 const EXEC_YIELD_MS = 10_000;
 const WRITE_YIELD_MS = 250;
 const yieldSchema = z.number().int().min(250).max(30_000).optional();
-const sessionIdSchema = z.number().int().positive().describe("Session ID returned by container_exec, scoped to the current environment.");
 const execSchema = z.object({
 	input: verbatim(z.string().optional().describe("Optional initial shell input written verbatim (include trailing newline to execute).")),
 	yield_time_ms: yieldSchema.describe(`Attachment window in milliseconds, not a command timeout; 250–30000, default ${EXEC_YIELD_MS}.`),
 });
 const writeSchema = z.object({
-	session_id: sessionIdSchema,
+	job_id: z.string().describe("The random `job_id` your `container_exec` call returned."),
 	text: verbatim(
 		z.string().optional().describe("Verbatim UTF-8 text to write to stdin (no backslash escaping). Mutually exclusive with raw_base64."),
 	),
@@ -82,10 +74,11 @@ type TransportState =
 	| { readonly status: "exited"; readonly km_exit_code: number | null; readonly signal: NodeJS.Signals | null };
 
 interface SessionDetails {
-	readonly session_id: number;
+	readonly job_id: string;
+	readonly terminal_url: string;
 	readonly transport: TransportState;
 	readonly output: string;
-	readonly log_path: string;
+	readonly log_path: string | undefined;
 	readonly cwd: string;
 	readonly command: string;
 	readonly output_bytes_total: number;
@@ -131,10 +124,6 @@ function assertNever(value: never): never {
 	throw new Error(`Unexpected collection result: ${String(value)}`);
 }
 
-function sessionNumber(session: ExecSession): number {
-	return Number(session.id);
-}
-
 function liveObserved(session: ExecSession): Observed {
 	return { text: session.liveSnapshot()?.text ?? "", omittedBytes: 0, screen: "changed", historyMayBeTruncated: false };
 }
@@ -142,7 +131,8 @@ function liveObserved(session: ExecSession): Observed {
 function sessionResult(session: ExecSession, seen: Observed): AgentToolResult<SessionDetails> {
 	const truncated = truncateTail(sanitizeOutputText(seen.text), { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
 	const details: SessionDetails = {
-		session_id: sessionNumber(session),
+		job_id: session.id,
+		terminal_url: `term://${session.id}`,
 		transport: transportState(session),
 		output: truncated.content,
 		log_path: session.logPath,
@@ -154,15 +144,21 @@ function sessionResult(session: ExecSession, seen: Observed): AgentToolResult<Se
 		failure_message: session.failureMessage,
 		note: EXIT_NOTE,
 	};
-	const lines = [`[${details.transport.status}] session_id: ${session.id}`, `log_path: ${session.logPath}`, `note: ${EXIT_NOTE}`];
+	const lines = [`[${details.transport.status}] job_id: ${details.job_id}`, `terminal_url: ${details.terminal_url}`];
+	if (details.log_path !== undefined) lines.push(`log_path: ${details.log_path}`);
+	lines.push(`note: ${EXIT_NOTE}`);
 	if (details.transport.status === "exited") {
 		lines.push(`km_exit_code: ${details.transport.km_exit_code}`, `signal: ${details.transport.signal ?? "none"}`);
 	}
 	if (session.failureMessage) lines.push(`failure: ${sanitizeOutputText(session.failureMessage)}`);
-	if (seen.historyMayBeTruncated) lines.push(`history: older scrolled-off lines are only in ${session.logPath}`);
+	if (seen.historyMayBeTruncated) {
+		lines.push(`history: older scrolled-off lines are ${details.log_path === undefined ? "not kept" : `only in ${details.log_path}`}`);
+	}
 	lines.push("---", details.output || (seen.screen === "unchanged" ? "(screen unchanged since the last call)" : "(no output)"));
 	if (truncated.truncated)
-		lines.push(`\n[Output truncated to the last ${DEFAULT_MAX_LINES} lines / ${DEFAULT_MAX_BYTES} bytes. Full output: ${session.logPath}]`);
+		lines.push(
+			`\n[Output truncated to the last ${DEFAULT_MAX_LINES} lines / ${DEFAULT_MAX_BYTES} bytes. Full output: ${details.log_path ?? details.terminal_url}]`,
+		);
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
 
@@ -202,14 +198,10 @@ async function collectSession(
 	yieldMs: number,
 	signal: AbortSignal | undefined,
 	onUpdate: AgentToolUpdateCallback<SessionDetails> | undefined,
-	store: SessionStore,
 ): Promise<AgentToolResult<SessionDetails>> {
-	session.touch();
 	const stream = onUpdate ? streamScreen(session, onUpdate) : undefined;
 	try {
-		const result = sessionResult(session, observed(await session.collect({ deadlineMs: Date.now() + yieldMs, externalAbort: signal })));
-		if (session.hasExited && session.outputClosed.isClosed) store.remove(session.id);
-		return result;
+		return sessionResult(session, observed(await session.collect({ deadlineMs: Date.now() + yieldMs, externalAbort: signal })));
 	} finally {
 		stream?.stop();
 	}
@@ -238,229 +230,135 @@ function resolveWriteBytes(params: z.infer<typeof writeSchema>): Uint8Array | un
 
 function sendRawBytes(session: ExecSession, bytes: Uint8Array | undefined): void {
 	if (bytes && bytes.length > 0 && !session.write(bytes)) {
-		throw new Error(`Container session ${session.id} stdin is closed; omit input to read its final output.`);
+		throw new Error(`Container session ${session.id} no longer accepts input; nothing was sent. Read term://${session.id} for its screen.`);
 	}
 }
 
-async function terminateSession(session: ExecSession, mode: EndMode): Promise<void> {
-	switch (mode) {
-		case "graceful":
-			session.terminate();
-			await waitForExitOrDeadline({ exited: session.exited, durationMs: 2_000 });
-			if (!session.hasExited) session.kill("SIGKILL");
-			break;
-		case "immediate":
-			session.kill("SIGKILL");
-			break;
-	}
-	await waitForExitOrDeadline({ exited: session.exited, durationMs: 500 });
-	if (!session.hasExited)
-		throw new Error(
-			`Container session ${session.id} km client is still running after SIGKILL; the session remains available for another kill attempt.`,
-		);
+function isSignal(name: string): name is NodeJS.Signals {
+	return name in constants.signals;
 }
 
-type EndMode = "graceful" | "immediate";
-
-interface ContainerTransport {
-	readonly argv: readonly string[];
-	readonly env: Readonly<Record<string, string>>;
+function killSignal(raw: string | undefined): NodeJS.Signals {
+	if (!raw) return "SIGTERM";
+	const upper = raw.toUpperCase();
+	const name = upper.startsWith("SIG") ? upper : `SIG${upper}`;
+	if (!isSignal(name)) throw new Error(`unknown signal "${raw}" (use SIGTERM, SIGINT, SIGKILL, …)`);
+	return name;
 }
 
-function registerContainerUrls(
-	store: SessionStore,
-	ensureEnv: (cwd: string) => Promise<PreparedEnv>,
-	getSession: (id: number, env: PreparedEnv) => ExecSession,
-	endSession: (session: ExecSession, mode: EndMode) => Promise<void>,
-): void {
-	const router = InternalUrlRouter.instance();
-	const resolveCwd = (context?: ResolveContext | WriteContext): string => {
-		const cwd = context?.cwd ?? context?.session?.cwd;
-		if (!cwd) throw new Error("cterm:// requires a working directory (context.cwd).");
-		return cwd;
+function resultText(result: AgentToolResult<SessionDetails>): string {
+	return result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+}
+
+function terminalOperations(sessions: ContainerSessions, session: ExecSession): TerminalOperations {
+	const { id } = session;
+	const requireOpen = (): void => {
+		if (sessions.get(id) !== session) throw closedTerminal(id);
 	};
-	const spec: SchemeSpec = {
-		backing: "virtual",
-		selectors: "lines",
-		immutable: true,
-		write: {
-			via: "handler",
-			payload: "verbatim",
-			scope: "workspace",
-			tier: () => "exec",
-			cancels: (url) => (url.rawPathname ?? url.pathname).endsWith("/kill"),
+	return {
+		writeStdin: async (content, _toolCallId, signal) => {
+			requireOpen();
+			sendRawBytes(session, encoder.encode(/[\r\n]$/.test(content) ? content : `${content}\r`));
+			return { text: resultText(await collectSession(session, WRITE_YIELD_MS, signal, undefined)), isError: false };
+		},
+		kill: async (rawSignal) => {
+			requireOpen();
+			const killed = await sessions.kill(session, killSignal(rawSignal));
+			const text = resultText(await collectSession(session, 0, undefined, undefined));
+			if (killed) return { text, killed };
+			return {
+				text: `Container session ${id}: its km client is still running after SIGKILL. The session stays open; write term://${id}/kill to try again.\n${text}`,
+				killed,
+			};
+		},
+		setOnExit: () => {
+			throw new Error(`Container terminal ${id} has no exit wake; poll it with container_write_stdin or read term://${id}.`);
+		},
+		cancelMonitor: () => {
+			throw new Error(`Container terminal ${id} has no monitor to cancel; poll it with container_write_stdin or read term://${id}.`);
 		},
 	};
-	const handler: ProtocolHandler & { readonly [ctermHandlerBrand]: true } = {
-		[ctermHandlerBrand]: true,
-		scheme: "cterm",
-		spec,
-		async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-			const host = url.rawHost || url.hostname;
-			const path = url.rawPathname ?? url.pathname;
-			if (!host) {
-				if (path !== "" && path !== "/") {
-					throw new Error(`Invalid cterm:// URL: ${url.href}. Use cterm:// or cterm://<id>.`);
-				}
-				const env = await ensureEnv(resolveCwd(context));
-				const sessions = store
-					.values()
-					.filter((session) => session.cwd === env.root)
-					.map((session) => ({
-						session_id: sessionNumber(session),
-						url: `cterm://${session.id}`,
-						transport: transportState(session),
-						command: sanitizeOutputText(session.displayCommand),
-						cwd: session.cwd,
-						log_path: session.logPath,
-						started_at_ms: session.startedAt,
-						failure_message: session.failureMessage,
-					}));
-				return {
-					url: url.href,
-					content: `${JSON.stringify(sessions, null, 2)}\n${EXIT_NOTE}`,
-					contentType: "text/plain",
-					immutable: true,
-					isDirectory: true,
-				};
-			}
-			if (path === "/kill") {
-				throw new Error(
-					`cterm://${host}/kill is write-only; reading it did not stop anything. Call write with ${JSON.stringify({ path: `cterm://${host}/kill`, content: "" })} to terminate, or read cterm://${host} for output.`,
-				);
-			}
-			if (path !== "" && path !== "/") {
-				throw new Error(`Invalid cterm:// URL: ${url.href}. Use cterm://, cterm://<id>, or write cterm://<id>/kill.`);
-			}
-			if (!/^\d+$/.test(host)) {
-				throw new Error(`Invalid container session id: ${host}`);
-			}
-			const env = await ensureEnv(resolveCwd(context));
-			const session = getSession(Number(host), env);
-			const result = await collectSession(session, 50, context?.signal, undefined, store);
-			const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-			return { url: url.href, content: text, contentType: "text/plain", immutable: true };
-		},
-		async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
-			const host = url.rawHost || url.hostname;
-			const path = url.rawPathname ?? url.pathname;
-			if (!host) {
-				throw new Error("cterm:// is read-only; write to cterm://<id> or cterm://<id>/kill.");
-			}
-			if (!/^\d+$/.test(host)) {
-				throw new Error(`Invalid container session id: ${host}`);
-			}
-			const id = Number(host);
-			if (path === "" || path === "/") {
-				const env = await ensureEnv(resolveCwd(context));
-				const session = getSession(id, env);
-				const data = /[\r\n]$/.test(content) ? content : `${content}\r`;
-				sendRawBytes(session, encoder.encode(data));
-				const result = await collectSession(session, 250, context?.signal, undefined, store);
-				return { content: result.content, details: { touchesNoFiles: true } };
-			}
-			if (path !== "/kill") {
-				throw new Error(`Unsupported cterm:// write target "${url.href}"; use cterm://<id> or cterm://<id>/kill.`);
-			}
-			const env = await ensureEnv(resolveCwd(context));
-			const session = getSession(id, env);
-			await endSession(session, "graceful");
-			const result = await collectSession(session, 500, context?.signal, undefined, store);
-			await session.release();
-			store.remove(session.id);
-			return { content: result.content, details: { touchesNoFiles: true } };
-		},
-	};
-	const existing = router.getHandler("cterm");
-	if (existing !== undefined && ctermHandlerBrand in existing && existing[ctermHandlerBrand] === true) {
-		router.unregister("cterm");
-	}
-	const outcome = registerInternalScheme(router, "omp-remote-build/cterm", handler);
-	if (outcome.kind !== "registered") {
-		throw new Error(`omp-remote-build: failed to register cterm:// (${outcome.reason})`);
-	}
+}
+
+function conversationRecords(ctx: ExtensionContext): RecordPlace {
+	return recordPlace(ctx.sessionManager.getArtifactsDir(), ctx.localProtocolOptions?.getSessionId?.() ?? "");
+}
+
+function survivorsMessage(survivors: readonly ExecSession[]): string {
+	const ids = survivors.map((session) => session.id).join(", ");
+	return tr(
+		`remote-build: the km client of container session ${ids} is still running after SIGKILL`,
+		`remote-build：容器会话 ${ids} 的 km 客户端在 SIGKILL 后仍在运行`,
+	);
+}
+
+export async function ensureTerminalUrls(): Promise<void> {
+	if (InternalUrlRouter.instance().getHandler("term") === undefined) await initializeTerminalUrls();
 }
 
 export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>): void {
-	const jobs = new Map<string, ContainerJob>();
-	const store = new SessionStore({ maxSessions: 64, lruProtectedCount: 8, onEvict: (session) => jobs.get(session.id)?.cancel() });
-	let lifecycle: "active" | "shutdown" = "active";
-	let nextSessionNumber = 1;
-	const getSession = (id: number, env: PreparedEnv): ExecSession => {
-		const session = store.get(String(id));
-		if (!session || session.cwd !== env.root) throw new Error(`Unknown container session ${id} in environment ${env.root}.`);
-		return session;
+	const endings = new Set<Promise<void>>();
+	const replaced = new Set<ContainerSessions>();
+	let ui: ExtensionContext["ui"] | undefined;
+	let unwatchRun: (() => void) | undefined;
+	const runEnded = (sessions: ContainerSessions): void => {
+		if (sessions === current) replaceSessions({ kind: "run_ended" });
 	};
-	const endSession = async (session: ExecSession, mode: EndMode): Promise<void> => {
-		const job = jobs.get(session.id);
-		job?.cancel();
-		try {
-			await terminateSession(session, mode);
-		} catch (error) {
-			job?.killFailed();
-			throw error;
-		}
-	};
-	const openSession = (host: JobHost, env: PreparedEnv, transport: ContainerTransport): ExecSession => {
-		const id = String(nextSessionNumber++);
-		const title = tr(`Container ${env.container}`, `容器 ${env.container}`);
-		let spawned: ExecSession | undefined;
-		let job: ContainerJob;
-		try {
-			job = ContainerJob.open(host, {
-				label: title,
-				command: transport.argv.join(" "),
-				cwd: env.root,
-				pids: () => (spawned !== undefined && !spawned.hasExited && spawned.pid !== undefined ? [spawned.pid] : []),
-				cancelled: () => {
-					if (spawned !== undefined) void endSession(spawned, "graceful").catch(() => undefined);
-				},
-				screen: () => spawned?.liveSnapshot(),
-				settledScreen: async () =>
-					spawned === undefined ? undefined : { text: observed(await spawned.collect({ deadlineMs: Date.now() })).text },
-			});
-		} catch (error) {
-			throw new Error(`Could not open container PTY: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		jobs.set(id, job);
-		const settle = (session: ExecSession): void => {
-			if (jobs.get(id) === job) jobs.delete(id);
-			job.returned({ exitCode: session.exitCode, signal: session.signal, failureMessage: session.failureMessage });
-		};
-		try {
-			spawned = ExecSession.spawn(id, {
-				command: transport.argv,
-				shell: env.config.shell,
-				title,
-				cwd: env.root,
-				env: { ...process.env, ...transport.env },
-				cols: 120,
-				rows: 30,
-			});
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (jobs.get(id) === job) jobs.delete(id);
-			job.returned({ exitCode: null, signal: null, failureMessage: message });
-			throw new Error(`Could not open container PTY: ${message}`);
-		}
-		const session = spawned;
-		session.onScreenChange(() => job.screenChanged());
-		session.onExit(settle);
-		return session;
+	let current = new ContainerSessions(runEnded);
+	const replaceSessions = (cause: SessionsEnd): void => {
+		const previous = current;
+		current = new ContainerSessions(runEnded);
+		replaced.add(previous);
+		const ending = previous.end(cause).then((survivors) => {
+			if (survivors.length === 0) replaced.delete(previous);
+			else ui?.notify(survivorsMessage(survivors), "warning");
+		});
+		endings.add(ending);
+		void ending.finally(() => endings.delete(ending));
 	};
 
-	registerContainerUrls(store, ensureEnv, getSession, endSession);
+	const unreachableSession = async (ctx: ExtensionContext, id: string): Promise<Error> => {
+		const closing = [current, ...replaced].some((sessions) => sessions.isClosing(id));
+		if (!closing && openTerminal(id)?.agentId === ctx.agent.id) {
+			return new Error(`Terminal ${id} is open, but it is not a session container_write_stdin can reach; write to term://${id} instead.`);
+		}
+		return refusedTerminal(conversationRecords(ctx), id, ctx.agent.id);
+	};
 
-	pi.on("session_shutdown", async () => {
-		lifecycle = "shutdown";
-		// Keep ownership until each local transport confirms exit. Killing km may leave the remote shell alive.
-		await Promise.all(
-			store.values().map(async (session) => {
-				await endSession(session, "immediate");
-				await session.releaseForShutdown();
-				store.remove(session.id);
-			}),
-		);
+	pi.on("session_start", async (_event, ctx) => {
+		ui = ctx.ui;
+		unwatchRun?.();
+		unwatchRun = undefined;
+		replaceSessions({ kind: "conversation_ended" });
+		if (ctx.agent.kind === "sub") {
+			const agentHost = await loadAgentHost();
+			const jobHost = jobHostFor(hostJobRegistry(), ctx);
+			unwatchRun = watchRun(agentHost, jobHost.kind === "found" ? jobHost.manager : undefined, ctx.agent.id, () =>
+				replaceSessions({ kind: "run_ended" }),
+			);
+		}
+		await Promise.all(endings);
+	});
+
+	const endConversation = async (ctx: ExtensionContext): Promise<void> => {
+		ui = ctx.ui;
+		replaceSessions({ kind: "conversation_ended" });
+		await Promise.all(endings);
+	};
+	pi.on("session_switch", async (event, ctx) => {
+		const previous = event.previousSessionFile;
+		const file = ctx.sessionManager.getSessionFile();
+		const reloaded = event.reason === "resume" && previous !== undefined && file !== undefined && resolve(previous) === resolve(file);
+		if (!reloaded) await endConversation(ctx);
+	});
+	pi.on("session_branch", async (_event, ctx) => endConversation(ctx));
+
+	pi.on("session_shutdown", async (_event, ctx) => {
+		unwatchRun?.();
+		unwatchRun = undefined;
+		const cause: SessionsEnd = ctx.agent.kind === "sub" ? { kind: "run_ended" } : { kind: "conversation_ended" };
+		const survivors = (await Promise.all([current, ...replaced].map((sessions) => sessions.end(cause)))).flat();
+		if (survivors.length > 0) throw new Error(survivorsMessage(survivors));
 	});
 
 	const execTool = {
@@ -473,10 +371,9 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		parameters: execSchema,
 		...sessionHooks("container_exec"),
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
+			const sessions = current;
 			const params = execSchema.parse(rawParams);
 			const env = await ensureEnv(ctx.cwd);
-			if (lifecycle === "shutdown") throw new Error("Remote-build session is shutting down; no new container PTYs can be opened.");
-			if (signal?.aborted) throw new Error("Container exec was cancelled before opening the PTY.");
 			try {
 				requireBunRuntime();
 			} catch (error) {
@@ -492,11 +389,25 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 				);
 			}
 			const transport = await execTransport(env.host, env.container, env.config.shell);
-			const session = openSession(jobHost.host, env, transport);
-			if (session.failureMessage) throw new Error(`Could not open container PTY: ${session.failureMessage}`);
-			store.insert(session);
-			sendRawBytes(session, params.input !== undefined ? encoder.encode(params.input) : undefined);
-			return collectSession(session, params.yield_time_ms ?? EXEC_YIELD_MS, signal, onUpdate, store);
+			const agentHost = await loadAgentHost();
+			if (signal?.aborted) throw new Error("Container exec was cancelled before opening the PTY.");
+			const { session, job } = sessions.open(agentHost, jobHost.manager, {
+				agent: ctx.agent,
+				title: tr(`Container ${env.container}`, `容器 ${env.container}`),
+				command: transport.argv,
+				shell: env.config.shell,
+				cwd: env.root,
+				env: { ...process.env, ...transport.env },
+				records: () => conversationRecords(ctx),
+			});
+			session.operatedBy(terminalOperations(sessions, session));
+			try {
+				sendRawBytes(session, params.input !== undefined ? encoder.encode(params.input) : undefined);
+				return await collectSession(session, params.yield_time_ms ?? EXEC_YIELD_MS, signal, onUpdate);
+			} finally {
+				if (session.hasExited) job.release();
+				else job.background();
+			}
 		},
 	} satisfies ToolDefinition<typeof execSchema> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(execTool));
@@ -513,10 +424,10 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = writeSchema.parse(rawParams);
 			const bytes = resolveWriteBytes(params);
-			const env = await ensureEnv(ctx.cwd);
-			const session = getSession(params.session_id, env);
+			const session = current.get(params.job_id);
+			if (session === undefined) throw await unreachableSession(ctx, params.job_id);
 			sendRawBytes(session, bytes);
-			return collectSession(session, params.yield_time_ms ?? WRITE_YIELD_MS, signal, onUpdate, store);
+			return collectSession(session, params.yield_time_ms ?? WRITE_YIELD_MS, signal, onUpdate);
 		},
 	} satisfies ToolDefinition<typeof writeSchema> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(writeTool));

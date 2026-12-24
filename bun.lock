@@ -199,7 +199,7 @@
 
     "modern-tar": ["modern-tar@0.8.7", "", {}, "sha512-q17gyzLiCw2wf/Rcl5c3EA5ynB2hOHb5+qMpbaILOQBaTiBx9bumfXC5sMk0wQrVoLtlBhW77dJTnLArlczsGg=="],
 
-    "omp-actual-terminal": ["omp-actual-terminal@github:oh-my-omp/omp-actual-terminal#93eea40", { "peerDependencies": { "@oh-my-pi/omptype": "*", "@oh-my-pi/pi-agent-core": "*", "@oh-my-pi/pi-ai": "*", "@oh-my-pi/pi-coding-agent": "*", "@oh-my-pi/pi-natives": "*", "@oh-my-pi/pi-tui": "*", "@oh-my-pi/pi-utils": "*" } }, "oh-my-omp-omp-actual-terminal-93eea40", "sha512-jf0JQFZqNqbZzXDpmtm9pG/rBy4mw65Rm9iXH1DB4Jp+j+0PvG53N8DyuW5GQ74v//pYTW9lXX7BeJ1v/3N69Q=="],
+    "omp-actual-terminal": ["omp-actual-terminal@github:oh-my-omp/omp-actual-terminal#8f2e5cf", { "peerDependencies": { "@oh-my-pi/omptype": "*", "@oh-my-pi/pi-agent-core": "*", "@oh-my-pi/pi-ai": "*", "@oh-my-pi/pi-coding-agent": "*", "@oh-my-pi/pi-natives": "*", "@oh-my-pi/pi-tui": "*", "@oh-my-pi/pi-utils": "*" } }, "oh-my-omp-omp-actual-terminal-8f2e5cf", "sha512-SqBHrb1RAH7PFGUiY1YB9dmXYZuaMJvCx/tgSw2/FRvZg38ph965C+w4nRIJTtsOPVjD1SAeDTIyU+w1ZjJcww=="],
 
     "puppeteer-core": ["puppeteer-core@25.18.1", "", { "dependencies": { "@puppeteer/browsers": "3.2.7", "chromium-bidi": "157.0.8090-0", "devtools-protocol": "0.0.1717327", "typed-query-selector": "^2.12.3", "webdriver-bidi-protocol": "1.0.2", "ws": "^8.22.1" } }, "sha512-C0wHOJHDfAggGBtN5uUfsJGpeSKtPL5jzhgQYDuz4XKeOG1FUkxeZI2M5yK7AUyrdHO+RgDuiCfjmOpcw3PYTA=="],
 

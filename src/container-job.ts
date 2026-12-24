@@ -1,7 +1,13 @@
+import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { sanitizeOutputText } from "omp-actual-terminal/src/output-safety.ts";
-import type { JobHost } from "./host-jobs.ts";
 
 const SCREEN_REPORT_MS = 500;
+
+type ContainerJobs = Pick<
+	AsyncJobManagerApi,
+	"register" | "acknowledgeDeliveries" | "cancel" | "backgroundJob" | "releaseForegroundJob" | "watchJobs" | "unwatchJobs"
+>;
 
 export interface ContainerScreen {
 	readonly text: string;
@@ -57,7 +63,7 @@ export class ContainerJob {
 
 	private constructor(
 		readonly id: string,
-		private readonly manager: JobHost["manager"],
+		private readonly manager: ContainerJobs,
 		settle: (end: JobEnd) => void,
 		private readonly report: () => ReportProgress | undefined,
 		private readonly screen: () => ContainerScreen | undefined,
@@ -65,12 +71,12 @@ export class ContainerJob {
 		this.state = { kind: "running", settle };
 	}
 
-	static open(host: JobHost, spec: ContainerJobSpec): ContainerJob {
+	static open(manager: ContainerJobs, spec: ContainerJobSpec): ContainerJob {
 		const ended = Promise.withResolvers<JobEnd>();
 		let job: ContainerJob | undefined;
 		let report: ReportProgress | undefined;
-		const id = host.manager.register(
-			"bash",
+		const id = manager.register(
+			"extension",
 			spec.label,
 			async ({ signal, reportProgress }) => {
 				report = (text) => reportProgress(text);
@@ -91,11 +97,29 @@ export class ContainerJob {
 				if (end.kind === "failed") throw new Error(text);
 				return text;
 			},
-			{ ownerId: host.ownerId, process: { command: spec.command, cwd: spec.cwd, pids: spec.pids } },
+			{
+				ownerId: MAIN_AGENT_ID,
+				holdsRun: false,
+				process: { command: spec.command, cwd: spec.cwd, pids: spec.pids },
+				foreground: true,
+			},
 		);
-		host.manager.acknowledgeDeliveries([id]);
-		job = new ContainerJob(id, host.manager, ended.resolve, () => report, spec.screen);
+		job = new ContainerJob(id, manager, ended.resolve, () => report, spec.screen);
 		return job;
+	}
+
+	background(): void {
+		this.manager.watchJobs([this.id]);
+		try {
+			this.manager.backgroundJob(this.id);
+			this.manager.acknowledgeDeliveries([this.id]);
+		} finally {
+			this.manager.unwatchJobs([this.id]);
+		}
+	}
+
+	release(): void {
+		this.manager.releaseForegroundJob(this.id);
 	}
 
 	screenChanged(): void {

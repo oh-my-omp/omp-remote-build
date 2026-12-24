@@ -5,18 +5,31 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type AgentSessionHandle, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as collect from "omp-actual-terminal/src/collect.ts";
+import * as agentRun from "omp-actual-terminal/src/agent-run.ts";
 import * as longWait from "omp-actual-terminal/src/long-wait.ts";
 import * as outputSafety from "omp-actual-terminal/src/output-safety.ts";
 import * as pty from "omp-actual-terminal/src/pty.ts";
 import * as terminalSession from "omp-actual-terminal/src/session.ts";
 import * as sessionStore from "omp-actual-terminal/src/session-store.ts";
+import * as terminalRecord from "omp-actual-terminal/src/terminal-record.ts";
+import * as terminalResource from "omp-actual-terminal/src/terminal-resource.ts";
+import * as terminalUrl from "omp-actual-terminal/src/terminal-url.ts";
 import { describeProbeGaps, type MemberKind, probeMembers } from "../omomp-shared/host-probe.ts";
 import { jobHostFor } from "./host-jobs.ts";
 
 type Expected = Readonly<Record<string, MemberKind>>;
 
-const JOB_MANAGER_METHODS = { register: "function", acknowledgeDeliveries: "function", cancel: "function" } as const satisfies Expected;
+const JOB_MANAGER_METHODS = {
+	register: "function",
+	acknowledgeDeliveries: "function",
+	cancel: "function",
+	backgroundJob: "function",
+	releaseForegroundJob: "function",
+	watchJobs: "function",
+	unwatchJobs: "function",
+	getRunningJobs: "function",
+	onJobsChanged: "function",
+} as const satisfies Expected;
 
 const EXEC_SESSION_METHODS = {
 	liveSnapshot: "function",
@@ -25,15 +38,20 @@ const EXEC_SESSION_METHODS = {
 	onExit: "function",
 	write: "function",
 	kill: "function",
-	terminate: "function",
-	touch: "function",
+	noteEnd: "function",
+	operatedBy: "function",
 	release: "function",
-	releaseForShutdown: "function",
 } as const satisfies Expected;
 
-const EXEC_SESSION_GETTERS = ["hasExited", "exitCode", "signal", "failureMessage", "totalBytesSeen", "exited"] as const;
+const EXEC_SESSION_GETTERS = ["hasExited", "exitCode", "signal", "failureMessage", "totalBytesSeen", "exited", "logPath"] as const;
 
-const SESSION_STORE_METHODS = { get: "function", values: "function", remove: "function", insert: "function" } as const satisfies Expected;
+const SESSION_STORE_METHODS = {
+	get: "function",
+	values: "function",
+	closing: "function",
+	subscribe: "function",
+	insert: "function",
+} as const satisfies Expected;
 
 function gaps(owner: string, target: object, expected: Expected): string[] {
 	const found = describeProbeGaps(owner, probeMembers(target, expected));
@@ -91,12 +109,23 @@ describe("host and omp-actual-terminal surface remote-build reaches that the sha
 		expect([
 			...gaps("AsyncJobManager.prototype", AsyncJobManager.prototype, JOB_MANAGER_METHODS),
 			...gaps("omp-actual-terminal/src/output-safety.ts", outputSafety, { sanitizeOutputText: "function" }),
-			...gaps("omp-actual-terminal/src/collect.ts", collect, { NO_OUTPUT: "object" }),
+			...gaps("omp-actual-terminal/src/agent-run.ts", agentRun, {
+				loadAgentHost: "function",
+				watchRun: "function",
+				runOpen: "function",
+				RunAnchor: "function",
+			}),
 			...gaps("omp-actual-terminal/src/long-wait.ts", longWait, { waitForExitOrDeadline: "function" }),
 			...gaps("omp-actual-terminal/src/pty.ts", pty, { requireBunRuntime: "function" }),
 			...gaps("omp-actual-terminal/src/session.ts", terminalSession, { ExecSession: "function" }),
 			...gaps("ExecSession", terminalSession.ExecSession, { spawn: "function" }),
 			...gaps("omp-actual-terminal/src/session-store.ts", sessionStore, { SessionStore: "function" }),
+			...gaps("omp-actual-terminal/src/terminal-record.ts", terminalRecord, { recordPlace: "function" }),
+			...gaps("omp-actual-terminal/src/terminal-resource.ts", terminalResource, {
+				closedTerminal: "function",
+				refusedTerminal: "function",
+			}),
+			...gaps("omp-actual-terminal/src/terminal-url.ts", terminalUrl, { initializeTerminalUrls: "function" }),
 			...terminalGaps(terminalSession.ExecSession.prototype, sessionStore.SessionStore.prototype),
 		]).toEqual([]);
 	});
@@ -133,18 +162,14 @@ test("a session homed on another thread gets no job host", () => {
 	expect(jobHostFor(registry, context("Main", manager))).toEqual({ kind: "missing", reason: "no-registry-entry" });
 });
 
-test("a subagent's container sessions become jobs of its session's manager, owned by the root agent", () => {
+test("a subagent's container sessions become jobs of its session's manager", () => {
 	const registry = new AgentRegistry();
 	const rootManager = sessionManager();
 	const subManager = sessionManager();
 	const jobs = jobManager();
 	registry.register({ id: "Main", displayName: "Main", kind: "main", session: hostSession(rootManager, jobs) });
 	registry.register({ id: "0-Task", displayName: "Task", kind: "sub", parentId: "Main", session: hostSession(subManager, jobs) });
-	const lookup = jobHostFor(registry, context("0-Task", subManager));
-	expect(lookup.kind).toBe("found");
-	if (lookup.kind !== "found") return;
-	expect(lookup.host.manager).toBe(jobs);
-	expect(lookup.host.ownerId).toBe("Main");
+	expect(jobHostFor(registry, context("0-Task", subManager))).toEqual({ kind: "found", manager: jobs });
 });
 
 test("a context the registry does not resolve to its own session gets no job host", () => {
