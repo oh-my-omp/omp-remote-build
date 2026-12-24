@@ -253,9 +253,7 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 		expect(seen.secret).toBe("S-test");
 
 		const transport = await execTransport(f.host, "rb-test", "bash");
-		expect(transport.argv).toEqual(["km", "exec", "--server", "stub-server", "rb-test", "bash"]);
-		expect(transport.argv).not.toContain("-c");
-		expect(transport.argv).not.toContain("-p");
+		expect(transport.command()).toEqual(["km", "exec", "--server", "stub-server", "rb-test", "bash"]);
 		expect(transport.env).toEqual({
 			KOMODO_CLI_HOST: stub.url,
 			KOMODO_CLI_KEY: "K-test",
@@ -267,7 +265,7 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 	}
 });
 
-test("the first container exec after a redeploy replaces the km terminal, later ones reuse it", async () => {
+test("the first km client started after a redeploy replaces the km terminal, later ones reuse it", async () => {
 	const spec: ContainerSpec = { name: "rb-recreated", image: "img:test", workdir: null, mounts: [], env: {} };
 	const stub = serveDeployment(spec);
 	const f = fixture(stub.url);
@@ -275,24 +273,15 @@ test("the first container exec after a redeploy replaces the km terminal, later 
 		await ensureContainer(f.host, spec, "redeploy");
 		expect(stub.types).toContain("Deploy");
 
-		expect((await execTransport(f.host, "rb-untouched", "bash")).argv).toEqual([
-			"km",
-			"exec",
-			"--server",
-			"stub-server",
-			"rb-untouched",
-			"bash",
-		]);
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual([
-			"km",
-			"exec",
-			"--server",
-			"stub-server",
-			"--recreate",
-			spec.name,
-			"bash",
-		]);
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
+		const untouched = await execTransport(f.host, "rb-untouched", "bash");
+		expect(untouched.command()).toEqual(["km", "exec", "--server", "stub-server", "rb-untouched", "bash"]);
+		untouched.started();
+		const [first, second] = await Promise.all([execTransport(f.host, spec.name, "bash"), execTransport(f.host, spec.name, "bash")]);
+		const recreating = ["km", "exec", "--server", "stub-server", "--recreate", spec.name, "bash"];
+		expect(first.command()).toEqual(recreating);
+		expect(second.command()).toEqual(recreating);
+		first.started();
+		expect(second.command()).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
 	} finally {
 		stub.stop();
 	}
@@ -305,7 +294,14 @@ test("ensure on a running unchanged container keeps the existing km terminal", a
 	try {
 		await ensureContainer(f.host, spec, "ensure");
 		expect(stub.types).not.toContain("Deploy");
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
+		expect((await execTransport(f.host, spec.name, "bash")).command()).toEqual([
+			"km",
+			"exec",
+			"--server",
+			"stub-server",
+			spec.name,
+			"bash",
+		]);
 	} finally {
 		stub.stop();
 	}

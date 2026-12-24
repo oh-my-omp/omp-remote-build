@@ -25,6 +25,8 @@ import {
 
 const IGNORE_TERM = "trap '' TERM; echo ignoring-$((40+2))\n";
 
+const RECREATING = { details: { command: expect.stringContaining(" --recreate ") } };
+
 let world: ContainerWorld;
 const instances: PluginInstance[] = [];
 
@@ -274,6 +276,7 @@ describe("a call still preparing its container session", () => {
 	test("opens nothing when the conversation is switched meanwhile", async () => {
 		const main = await plugin();
 		await main.open();
+		await world.redeploy();
 		const before = clientPids();
 		const held = world.holdPreparation();
 		const call = main.exec();
@@ -286,11 +289,14 @@ describe("a call still preparing its container session", () => {
 		held.release();
 		expect(await outcome).toContain("no container PTY was opened");
 		expect(clientPids().filter((pid) => !before.includes(pid))).toEqual([]);
+		expect((await main.open()).result).toMatchObject(RECREATING);
+		expect((await main.open()).result).not.toMatchObject(RECREATING);
 	});
 
 	test("opens nothing when the agent's result is accepted meanwhile", async () => {
 		const worker = await plugin({ agent: subagent("0-Preparing") });
 		await worker.open();
+		await world.redeploy();
 		const held = world.holdPreparation();
 		const outcome = worker.exec().then(
 			() => "opened",
@@ -301,11 +307,13 @@ describe("a call still preparing its container session", () => {
 		held.release();
 		expect(await outcome).toContain("no container PTY was opened");
 		expect(await waitFor(() => clientPids().length === 0, 2_000)).toBe(true);
+		expect((await (await plugin()).open()).result).toMatchObject(RECREATING);
 	});
 
 	test("opens nothing when the call is cancelled meanwhile", async () => {
 		const main = await plugin();
 		await main.open();
+		await world.redeploy();
 		const before = clientPids();
 		const held = world.holdPreparation();
 		const cancel = new AbortController();
@@ -318,6 +326,7 @@ describe("a call still preparing its container session", () => {
 		held.release();
 		expect(await outcome).toContain("cancelled before opening the PTY");
 		expect(clientPids()).toEqual(before);
+		expect((await main.open()).result).toMatchObject(RECREATING);
 	});
 });
 
@@ -360,6 +369,7 @@ describe("the limit of 64 open sessions", () => {
 		const pids = clientPids();
 		expect(pids).toHaveLength(64);
 
+		await world.redeploy();
 		await expect(main.exec()).rejects.toThrow(/64 open container sessions/);
 		expect(clientPids()).toEqual(pids);
 		const [oldest] = results;
@@ -368,6 +378,8 @@ describe("the limit of 64 open sessions", () => {
 		expect(textOf(answered)).toContain("usable-42");
 
 		await main.write({ job_id: idOf(oldest), text: "exit", enter: true, yield_time_ms: 3_000 });
-		expect(textOf(await main.exec())).toStartWith("[running]");
+		const reopened = await main.exec();
+		expect(textOf(reopened)).toStartWith("[running]");
+		expect(reopened).toMatchObject(RECREATING);
 	}, 30_000);
 });

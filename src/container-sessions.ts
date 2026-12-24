@@ -6,6 +6,7 @@ import { ExecSession } from "omp-actual-terminal/src/session.ts";
 import { SessionStore } from "omp-actual-terminal/src/session-store.ts";
 import type { RecordCause, RecordPlace } from "omp-actual-terminal/src/terminal-record.ts";
 import { ContainerJob } from "./container-job.ts";
+import type { ExecTransport } from "./komodo.ts";
 
 const MAX_SESSIONS = 64;
 const TERM_GRACE_MS = 2_000;
@@ -16,7 +17,7 @@ export type SessionsEnd = Extract<RecordCause, { kind: "conversation_ended" | "r
 export interface ContainerLaunch {
 	readonly agent: ExtensionAgentIdentity;
 	readonly title: string;
-	readonly command: readonly string[];
+	readonly transport: Pick<ExecTransport, "command" | "started">;
 	readonly shell: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
@@ -60,6 +61,7 @@ export class ContainerSessions {
 				`Container session limit reached: this agent has ${MAX_SESSIONS} open container sessions, the most it can have. End one with write term://<job_id>/kill first; read term:// lists them.`,
 			);
 		}
+		const command = launch.transport.command();
 		let spawned: ExecSession | undefined;
 		let job: ContainerJob;
 		try {
@@ -69,7 +71,7 @@ export class ContainerSessions {
 			}
 			job = ContainerJob.open(jobs, {
 				label: launch.title,
-				command: launch.command.join(" "),
+				command: command.join(" "),
 				cwd: launch.cwd,
 				pids: () => (spawned !== undefined && !spawned.hasExited && spawned.pid !== undefined ? [spawned.pid] : []),
 				cancelled: () => {
@@ -86,7 +88,7 @@ export class ContainerSessions {
 			throw openFailure(error instanceof Error ? error.message : String(error));
 		}
 		const session = ExecSession.spawn({
-			command: launch.command,
+			command,
 			shell: launch.shell,
 			title: launch.title,
 			cwd: launch.cwd,
@@ -103,6 +105,7 @@ export class ContainerSessions {
 			this.releaseIdleAnchor();
 			throw openFailure(session.failureMessage ?? "the km client did not start");
 		}
+		launch.transport.started();
 		this.jobs.set(session.id, job);
 		session.onScreenChange(() => job.screenChanged());
 		session.onExit(() => {

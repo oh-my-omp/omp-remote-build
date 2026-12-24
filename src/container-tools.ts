@@ -394,7 +394,7 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 			const { session, job } = sessions.open(agentHost, jobHost.manager, {
 				agent: ctx.agent,
 				title: tr(`Container ${env.container}`, `容器 ${env.container}`),
-				command: transport.argv,
+				transport,
 				shell: env.config.shell,
 				cwd: env.root,
 				env: { ...process.env, ...transport.env },

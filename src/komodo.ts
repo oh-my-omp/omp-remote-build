@@ -538,16 +538,26 @@ export async function containerRunning(host: HostConfig, name: string): Promise<
 	return state === "running" || state === "paused" || state === "restarting" || state === "stopping" || state === "removing";
 }
 
-export async function execTransport(
-	host: HostConfig,
-	container: string,
-	shell: string,
-): Promise<{ readonly argv: string[]; readonly env: Readonly<Record<string, string>> }> {
+export interface ExecTransport {
+	readonly env: Readonly<Record<string, string>>;
+	command(): readonly string[];
+	started(): void;
+}
+
+export async function execTransport(host: HostConfig, container: string, shell: string): Promise<ExecTransport> {
 	const endpoint = await loadEndpoint(host);
-	const terminal = recreatedContainers.delete(container) ? ["--recreate"] : [];
 	return {
-		argv: [host.bin.km, "exec", "--server", host.komodo.server, ...terminal, container, shell],
 		env: { KOMODO_CLI_HOST: endpoint.host, KOMODO_CLI_KEY: endpoint.key, KOMODO_CLI_SECRET: endpoint.secret },
+		command: () => [
+			host.bin.km,
+			"exec",
+			"--server",
+			host.komodo.server,
+			...(recreatedContainers.has(container) ? ["--recreate"] : []),
+			container,
+			shell,
+		],
+		started: () => void recreatedContainers.delete(container),
 	};
 }
 

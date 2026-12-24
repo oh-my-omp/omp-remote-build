@@ -35,6 +35,7 @@ export interface ContainerWorld {
 	readonly ensureEnv: (cwd: string) => Promise<PreparedEnv>;
 	addWorktree(name: string): Promise<string>;
 	holdPreparation(): HeldPreparation;
+	redeploy(): Promise<void>;
 	dispose(): Promise<void>;
 }
 
@@ -63,7 +64,7 @@ export async function openWorld(): Promise<ContainerWorld> {
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
 	const deployed = new Map<string, Promise<PreparedEnv>>();
-	const deploy = async (worktree: string): Promise<PreparedEnv> => {
+	const deploy = async (worktree: string, mode: "ensure" | "redeploy"): Promise<PreparedEnv> => {
 		const [host, config] = await Promise.all([loadHost(), loadConfig(worktree)]);
 		if (config === undefined) throw new Error(`${worktree} is not a remote-build project`);
 		const id = envIdFor(worktree);
@@ -76,14 +77,14 @@ export async function openWorld(): Promise<ContainerWorld> {
 			config,
 			host,
 		};
-		await ensureContainer(host, envContainerSpec(env, LOOPBACK_IMAGE), "ensure");
+		await ensureContainer(host, envContainerSpec(env, LOOPBACK_IMAGE), mode);
 		return env;
 	};
 	return {
 		root,
 		cwd,
 		ensureEnv: (worktree) => {
-			const env = deployed.get(worktree) ?? deploy(worktree);
+			const env = deployed.get(worktree) ?? deploy(worktree, "ensure");
 			deployed.set(worktree, env);
 			return env;
 		},
@@ -106,6 +107,9 @@ export async function openWorld(): Promise<ContainerWorld> {
 					open.resolve();
 				},
 			};
+		},
+		redeploy: async () => {
+			await deploy(cwd, "redeploy");
 		},
 		dispose: async () => {
 			restoreDirs();
