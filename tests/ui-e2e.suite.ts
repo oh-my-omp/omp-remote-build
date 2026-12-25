@@ -38,7 +38,8 @@ const STATUS_PREFIX = "remote-build:";
 const STATUS_SYNC = "remote-build: init sync";
 const STATUS_DEPLOY = "remote-build: init deploy";
 const EXEC_OUTPUT = "ui-e2e-42";
-const PROJECT_TOOLS = ["container_exec", "container_write_stdin", "remote_env_init"] as const;
+const PROJECT_TOOLS = ["container_exec", "remote_env_init"] as const;
+const PLUGINS = ["node_modules/omp-actual-terminal/src/index.ts", "src/index.ts"];
 const TIMING: LoopbackTiming = { flushMs: 2_500, deployMs: 2_500, failRedeploy: false };
 const LIVE_TIMEOUT_MS = 60_000;
 
@@ -55,12 +56,13 @@ const REPLAY_FIELDS: readonly ReportField[] = [
 	field("candidate", lineValue("this Dockerfile and bootstrap are published when your final report has result: success")),
 ];
 
+const EXEC_INPUT = "echo ui-e2e-$((6*7))";
 const SESSION_OPEN_TURNS: readonly UiE2eTurn[] = [
 	{ text: INIT_NOTE, calls: [{ name: "remote_env_init", arguments: {} }] },
-	{ calls: [{ name: "container_exec", arguments: { input: "echo ui-e2e-$((6*7))\n", yield_time_ms: 1_500 } }] },
+	{ calls: [{ name: "container_exec", arguments: { input: `${EXEC_INPUT}\n`, yield_time_ms: 1_500 } }] },
 ];
 const SESSION_TOOL_ROWS = 4;
-const JOB_ID = /^\[[^\]]+\] job_id: (\S+)$/m;
+const JOB_ID = /^job_id: (\S+)$/m;
 
 type WireMessage = { readonly role: string; readonly text: string };
 
@@ -97,9 +99,9 @@ function sessionTurn(request: UiE2eRequest): UiE2eTurn | undefined {
 	const jobId = jobIdOf(request);
 	switch (results.length) {
 		case 2:
-			return { calls: [{ name: "container_write_stdin", arguments: { job_id: jobId, text: "exit", enter: true, yield_time_ms: 2_000 } }] };
+			return { calls: [{ name: "terminal_steps", arguments: { job_id: jobId, steps: "line exit\nexit" } }] };
 		case 3:
-			return { calls: [{ name: "container_write_stdin", arguments: { job_id: jobId, text: "pwd", enter: true } }] };
+			return { calls: [{ name: "terminal_steps", arguments: { job_id: jobId, steps: "line pwd" } }] };
 		default:
 			return undefined;
 	}
@@ -119,7 +121,7 @@ function scripted(turns: readonly UiE2eTurn[], last: string): UiE2eProviderScrip
 	};
 }
 
-/** The loopback worktree gives the main agent its three project tools and keeps the preparer's tool from it. */
+/** The loopback worktree gives the main agent its two project tools and keeps the preparer's tool from it. */
 function assertProjectTools(ctx: CommonVerifyContext): void {
 	const first = ctx.requests[0];
 	assert.ok(first !== undefined, "omp sent no request");
@@ -173,6 +175,21 @@ function headRow(
 	return { label: labelMatch, glyph: glyph.style };
 }
 
+function shellHeadRow(screen: TuiScreen, label: string, command: string, glyph: string | undefined, after: number): TuiTextMatch {
+	const head = below(screen, `${label} ${command}`, after);
+	const labelMatch = screen.findText(label).find((candidate) => candidate.row === head.row);
+	const commandMatch = screen.findText(command).find((candidate) => candidate.row === head.row);
+	assert.ok(labelMatch !== undefined && commandMatch !== undefined, `the ${label} head row is split\n${screen.dumpAnnotated()}`);
+	assert.ok(labelMatch.dominantStyle.bold, `the ${label} label is not strong (${tuiStyleKey(labelMatch.dominantStyle)})`);
+	assert.ok(tuiStylesDiffer(commandMatch.dominantStyle, labelMatch.dominantStyle), `the ${label} command is not muted against the label`);
+	assert.equal(
+		head.lineText.slice(0, head.col).trim(),
+		glyph ?? "",
+		`the ${label} card has another outcome glyph\n${screen.dumpAnnotated()}`,
+	);
+	return head;
+}
+
 function assertTone(glyph: TuiCellStyle, tone: TuiCellStyle, what: string): void {
 	assert.notEqual(glyph.fg.kind, "default", `${what}: the outcome glyph has no colour`);
 	assert.equal(tuiColorKey(glyph.fg), tuiColorKey(tone.fg), `${what}: the outcome glyph is not painted in the outcome tone`);
@@ -196,29 +213,24 @@ function assertSessionTui(ctx: TuiVerifyContext): void {
 	kvRow(screen, "image", LOOPBACK_IMAGE, init.label.row);
 	kvRow(screen, "image source", "configured image", init.label.row);
 
-	const exec = headRow(screen, "Container exec", "echo ui-e2e-$((6*7))", init.label.row);
-	const output = screen.findText(EXEC_OUTPUT).find((match) => match.row > exec.label.row && match.lineText.trim() === EXEC_OUTPUT);
+	const exec = shellHeadRow(screen, "Container exec", EXEC_INPUT, undefined, init.label.row);
+	const output = screen.findText(EXEC_OUTPUT).find((match) => match.row > exec.row && match.lineText.trim() === EXEC_OUTPUT);
 	assert.ok(output !== undefined, `the container_exec body does not show the container output line\n${screen.dumpAnnotated()}`);
-	kvRow(screen, "session", jobId, output.row);
-	const running = kvRow(screen, "transport", "running", output.row);
-	assertTone(exec.glyph, ready.value.dominantStyle, "container_exec");
+	const open = below(screen, `background · terminal ${jobId}`, output.row);
 
-	const exited = headRow(screen, "Container stdin", `session ${jobId} · exit · enter`, running.value.row);
-	assertTone(exited.glyph, ready.value.dominantStyle, "container_write_stdin exit");
-	const closed = kvRow(screen, "transport", "exited (km 0)", exited.label.row);
+	const exited = shellHeadRow(screen, "Terminal steps", `# steps → ${jobId} line exit exit`, "✓", open.row);
+	const closed = below(screen, "exit 0", exited.row);
 
-	const refused = headRow(screen, "Container stdin", `session ${jobId} · pwd · enter`, closed.value.row);
+	const refused = shellHeadRow(screen, "Terminal steps", `# steps → ${jobId} line pwd`, "✘", closed.row);
 	const refusal = `terminal_closed: Terminal ${jobId} is closed and takes no more operations; read term://${jobId} for its record.`;
-	const message = below(screen, `terminal_closed: Terminal ${jobId}`, refused.label.row);
+	const message = below(screen, `terminal_closed: Terminal ${jobId}`, refused.row);
 	const shown = screen.lines.slice(message.row).join("").replace(/\s+/g, "");
 	assert.ok(shown.includes(refusal.replace(/\s+/g, "")), `the refusal does not read ${JSON.stringify(refusal)}\n${screen.dumpAnnotated()}`);
-	assert.notEqual(
-		tuiColorKey(message.dominantStyle.fg),
-		tuiColorKey(ready.value.dominantStyle.fg),
-		"the refusal is painted in the success tone",
-	);
-	assertTone(refused.glyph, message.dominantStyle, "container_write_stdin refusal");
-	below(screen, DONE, message.row);
+	const failed = below(screen, "failed", message.row);
+	const tones = [open, closed, failed].map((match) => tuiColorKey(match.dominantStyle.fg));
+	assert.equal(new Set(tones).size, 3, `an open, an exited and a refused terminal share a footer color: ${tones.join(", ")}`);
+	assert.equal(tones[1], tuiColorKey(ready.value.dominantStyle.fg), "exit 0 is not painted in the success tone");
+	below(screen, DONE, failed.row);
 }
 
 function assertFailureTui(ctx: TuiVerifyContext): void {
@@ -433,12 +445,26 @@ async function assertToned(screen: TernScreen, key: string, value: string, toneC
 	return toned;
 }
 
-/** The card body holds a terminal screen block above its kv rows. */
-function assertScreenBlock(card: TernCard, title: string): void {
+async function assertShellCard(
+	screen: TernScreen,
+	card: TernCard,
+	title: string,
+	expected: { readonly headline: string; readonly output: string; readonly state: string; readonly tone: string },
+): Promise<void> {
+	const shown = JSON.stringify(card.body.map((node) => [node.className, node.text]));
+	const tokens = card.body.filter((node) => node.className.startsWith("tk-"));
+	const headline =
+		tokens.map((node) => node.text).join("") === expected.headline
+			? tokens[0]
+			: card.body.find((node) => node.text.replace(/\s+/g, " ").trim() === expected.headline);
+	assert.ok(headline !== undefined, `${title}: no headline ${JSON.stringify(expected.headline)} in ${shown}`);
+	const state = card.body.find((node) => node.text.trim() === expected.state && node.className.split(" ").includes(expected.tone));
+	assert.ok(state !== undefined, `${title}: no ${JSON.stringify(expected.state)} in .${expected.tone} in ${shown}`);
+	assert.ok(state.rect[1] > headline.rect[1], `${title}: the state is not below the headline`);
 	const block = card.body.find((node) => node.className.split(" ").includes("sf-ansi"));
-	const session = card.kv.get("session");
-	assert.ok(block !== undefined && block.rect[2] > 0 && block.rect[3] >= 16, `${title}: the body shows no container screen`);
-	assert.ok(session !== undefined && block.rect[1] < session.rect[1], `${title}: the container screen is not above the session fields`);
+	assert.ok(block !== undefined && block.rect[2] > 0 && block.rect[3] >= 16, `${title}: the body shows no terminal screen`);
+	assert.ok(block.rect[1] > headline.rect[1] && block.rect[1] < state.rect[1], `${title}: the screen is not between headline and state`);
+	await screen.expectSurface(expected.output);
 }
 
 async function assertSessionTern(ctx: TernVerifyContext): Promise<void> {
@@ -450,17 +476,30 @@ async function assertSessionTern(ctx: TernVerifyContext): Promise<void> {
 	);
 	await settle(screen, DONE, SESSION_TOOL_ROWS);
 	const jobId = jobIdOf(ctx.requests.at(-1));
-	const exec = await openCard(screen, 1, "Container exec", "st-done", ["session", "transport"]);
-	assertKv(exec, "Container exec", { session: jobId, transport: "running" });
-	assertScreenBlock(exec, "Container exec");
+	const exec = await openCard(screen, 1, "Container exec", "st-done", []);
+	await assertShellCard(screen, exec, "Container exec", {
+		headline: `$ ${EXEC_INPUT}`,
+		output: EXEC_OUTPUT,
+		state: `background · terminal ${jobId}`,
+		tone: "sf-t-warning",
+	});
 	await toggleCard(screen, 1, "Container exec", false);
-	const exited = await openCard(screen, 2, "Container stdin", "st-done", ["session", "transport"]);
-	assertKv(exited, "Container stdin", { session: jobId, transport: "exited (km 0)" });
-	assertScreenBlock(exited, "Container stdin");
-	await toggleCard(screen, 2, "Container stdin", false);
-	const refused = await openCard(screen, 3, "Container stdin", "st-error", []);
-	assert.equal(refused.kv.size, 0, "the refused container_write_stdin shows session fields instead of the host's error card");
-	await toggleCard(screen, 3, "Container stdin", false);
+	const exited = await openCard(screen, 2, "Terminal steps", "st-done", []);
+	await assertShellCard(screen, exited, "Terminal steps", {
+		headline: `# steps → ${jobId} line exit exit`,
+		output: EXEC_OUTPUT,
+		state: "exit 0",
+		tone: "sf-t-success",
+	});
+	await toggleCard(screen, 2, "Terminal steps", false);
+	const refused = await openCard(screen, 3, "Terminal steps", "st-error", []);
+	await assertShellCard(screen, refused, "Terminal steps", {
+		headline: `# steps → ${jobId} line pwd`,
+		output: `terminal_closed: Terminal ${jobId}`,
+		state: "failed",
+		tone: "sf-t-error",
+	});
+	await toggleCard(screen, 3, "Terminal steps", false);
 	const init = await openCard(screen, 0, "Remote env init", "st-done", ["status", "container", "image", "image source", "bootstrap"]);
 	assertKv(init, "Remote env init", {
 		status: "ready",
@@ -580,6 +619,7 @@ type LiveFlow = {
 function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
 	const shared = {
 		covers: flow.covers,
+		extensions: PLUGINS,
 		models: [{ id: "main" }],
 		timeoutMs: LIVE_TIMEOUT_MS,
 		fixture: (context: UiE2eFixtureContext) => startLoopbackHost(context, { ...TIMING, failRedeploy: flow.failRedeploy }),

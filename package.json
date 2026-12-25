@@ -43,11 +43,6 @@
 		"@oh-my-pi/pi-utils": "*",
 		"omp-actual-terminal": "*"
 	},
-	"peerDependenciesMeta": {
-		"omp-actual-terminal": {
-			"optional": true
-		}
-	},
 	"scripts": {
 		"typecheck": "tsc --noEmit",
 		"lint": "biome check .",

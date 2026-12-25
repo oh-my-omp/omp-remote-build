@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import type { ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { dropOpen, holdOpen } from "omp-actual-terminal/src/terminal-resource.ts";
+import { provideOpener } from "omp-actual-terminal/src/terminal-opener.ts";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { registerContainerTools } from "./container-tools.ts";
@@ -13,7 +12,6 @@ import { createRemoteBuildStatus } from "./status.ts";
 import type { PreparedEnv } from "./types.ts";
 
 const ENSURE_ENV_SENTINEL = "ensureEnv-reached-sentinel";
-const JOB_ID = "00c0de0000000001";
 
 type RegisteredTool = Pick<ToolDefinition, "name" | "parameters" | "execute">;
 
@@ -46,66 +44,22 @@ async function callTool(tool: RegisteredTool, args: unknown, ctx: ExtensionConte
 	return await tool.execute("tc-1", args, undefined, undefined, ctx);
 }
 
-beforeEach(() => {
-	InternalUrlRouter.resetForTests();
-});
-
-afterEach(() => {
-	InternalUrlRouter.resetForTests();
-});
-
-test("container_write_stdin takes raw_base64 or text, enter and special_key, never both", async () => {
-	const writeTool = collectTools().get("container_write_stdin")!;
+test("container_exec names the missing omp-actual-terminal plugin before it prepares anything", async () => {
+	const execTool = collectTools().get("container_exec")!;
 	const ctx = fakeContext("main");
-
-	for (const args of [
-		{ job_id: JOB_ID, raw_base64: "YQ==" },
-		{ job_id: JOB_ID, text: "ls", enter: true },
-		{ job_id: JOB_ID, special_key: "ctrl-c" },
-	]) {
-		await expect(callTool(writeTool, args, ctx)).rejects.toThrow(/unknown_terminal/);
-	}
-	for (const args of [
-		{ job_id: JOB_ID, raw_base64: "YQ==", text: "ls" },
-		{ job_id: JOB_ID, raw_base64: "YQ==", enter: true },
-		{ job_id: JOB_ID, raw_base64: "YQ==", special_key: "ctrl-c" },
-	]) {
-		await expect(callTool(writeTool, args, ctx)).rejects.toThrow(/cannot be combined/);
-	}
-});
-
-test("container_write_stdin sends the owner of an open terminal of another kind to term://, and nobody else", async () => {
-	const writeTool = collectTools().get("container_write_stdin")!;
-	const hold = (agentId: string): void =>
-		holdOpen({
-			id: JOB_ID,
-			agentId,
-			project: () => {
-				throw new Error("not read");
-			},
-			operations: undefined,
-		});
+	await expect(callTool(execTool, {}, ctx)).rejects.toThrow(
+		"container_exec needs the omp-actual-terminal plugin, which is not loaded for this agent.",
+	);
+	const withdraw = provideOpener(ctx.agent.id, () => ({ open: () => Promise.reject(new Error("not reached")) }));
 	try {
-		hold("a1");
-		await expect(callTool(writeTool, { job_id: JOB_ID, text: "ls" }, fakeContext("main"))).rejects.toThrow(
-			`Terminal ${JOB_ID} is open, but it is not a session container_write_stdin can reach; write to term://${JOB_ID} instead.`,
-		);
-		hold("someone-else");
-		await expect(callTool(writeTool, { job_id: JOB_ID, text: "ls" }, fakeContext("main"))).rejects.toThrow(/unknown_terminal/);
+		await expect(callTool(execTool, {}, ctx)).rejects.toThrow(ENSURE_ENV_SENTINEL);
 	} finally {
-		dropOpen(JOB_ID);
+		withdraw();
 	}
 });
 
-test("container_write_stdin.text and container_exec.input keep whitespace-only input verbatim", async () => {
-	const tools = collectTools();
-	const writeTool = tools.get("container_write_stdin")!;
-	const execTool = tools.get("container_exec")!;
-	const ctx = fakeContext("main");
-
-	for (const text of [" ", "\n"]) {
-		await expect(callTool(writeTool, { job_id: JOB_ID, raw_base64: "YQ==", text }, ctx)).rejects.toThrow(/cannot be combined/);
-	}
+test("container_exec.input keeps whitespace-only input verbatim", () => {
+	const execTool = collectTools().get("container_exec")!;
 
 	let seen: unknown;
 	const execProbe = omompTool({

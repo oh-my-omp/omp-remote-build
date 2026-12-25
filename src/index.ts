@@ -6,7 +6,7 @@ import { applyActiveTools } from "../omomp-shared/active-tools.ts";
 import { createDeltaStream, type Delta } from "../omomp-shared/context-delta.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { CONFIG_PATH, loadConfig } from "./config.ts";
-import { ensureTerminalUrls, registerContainerTools } from "./container-tools.ts";
+import { registerContainerTools } from "./container-tools.ts";
 import { humanErrorMessage, RemoteBuildError } from "./diagnostics.ts";
 import { checkHost, envIdFor, isMainCheckout, prepareEnv, worktreeRoot } from "./environment.ts";
 import { loadHost } from "./host.ts";
@@ -33,15 +33,16 @@ const NON_WRITING_TOOLS: Record<string, true> = {
 	ctx: true,
 	wait: true,
 	container_exec: true,
-	container_write_stdin: true,
+	monitor: true,
+	set_on_exit: true,
+	list_sessions: true,
 	remote_env_build_image: true,
 };
 
-const CONTAINER_TOOLS = ["container_exec", "container_write_stdin"];
+const CONTAINER_TOOLS = ["container_exec"];
 
 const PLUGIN_TOOLS: Record<string, true> = {
 	container_exec: true,
-	container_write_stdin: true,
 	remote_env_init: true,
 	remote_env_build_image: true,
 };
@@ -112,7 +113,6 @@ export default function remoteBuild(pi: ExtensionAPI) {
 
 	const startLifecycle = async (ctx: ExtensionContext, force: boolean): Promise<void> => {
 		const availability = await availabilityFor(ctx);
-		if (availability.kind === "project") await ensureTerminalUrls();
 		const own = new Set(availableTools(availability));
 		await writeOwnTools(own, force);
 		baseline = own;
@@ -121,7 +121,6 @@ export default function remoteBuild(pi: ExtensionAPI) {
 
 	const reconcile = async (ctx: ExtensionContext): Promise<Delta> => {
 		const availability = await availabilityFor(ctx);
-		if (availability.kind === "project") await ensureTerminalUrls();
 		const available = availableTools(availability);
 		if (available.some((name) => !baseline.has(name))) {
 			const widened = new Set([...baseline, ...available]);

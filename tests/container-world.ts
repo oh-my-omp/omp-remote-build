@@ -1,10 +1,17 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentToolResult, ExtensionAgentIdentity, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
+import { fileURLToPath } from "node:url";
+import type { AgentToolResult, Extension, ExtensionAgentIdentity, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
 import { BUILTIN_TOOLS, Settings, type ToolSession } from "@oh-my-pi/pi-coding-agent";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import {
+	bindPreparedExtensions,
+	ExtensionRuntime,
+	importExtensionModule,
+	loadExtensionFromFactory,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import type { ExtensionRuntime as RuntimeActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -17,12 +24,13 @@ import { loadConfig } from "../src/config.ts";
 import { registerContainerTools } from "../src/container-tools.ts";
 import { envContainerSpec, envIdFor } from "../src/environment.ts";
 import { loadHost } from "../src/host.ts";
-import remoteBuild from "../src/index.ts";
 import { ensureContainer } from "../src/komodo.ts";
 import type { PreparedEnv } from "../src/types.ts";
 import { LOOPBACK_IMAGE, startLoopbackHost } from "./loopback-host.ts";
 
 export const TERMINAL_ID = /^[0-9a-f]{16}$/;
+
+export const TERMINAL_PLUGIN = fileURLToPath(import.meta.resolve("omp-actual-terminal/src/index.ts"));
 
 export interface HeldPreparation {
 	readonly reached: Promise<void>;
@@ -39,8 +47,16 @@ export interface ContainerWorld {
 	dispose(): Promise<void>;
 }
 
+function pathWithoutTern(searched: string): string {
+	return searched
+		.split(path.delimiter)
+		.filter((dir) => dir !== "" && !existsSync(path.join(dir, "tern")))
+		.join(path.delimiter);
+}
+
 function hostEnv(): Record<string, string> {
-	return Object.fromEntries(Object.entries(process.env).flatMap(([key, value]) => (value === undefined ? [] : [[key, value]])));
+	const env = Object.fromEntries(Object.entries(process.env).flatMap(([key, value]) => (value === undefined ? [] : [[key, value]])));
+	return { ...env, PATH: pathWithoutTern(env.PATH ?? "") };
 }
 
 export async function openWorld(): Promise<ContainerWorld> {
@@ -63,6 +79,8 @@ export async function openWorld(): Promise<ContainerWorld> {
 	);
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
+	const searched = process.env.PATH;
+	process.env.PATH = loopback.env?.PATH;
 	const deployed = new Map<string, Promise<PreparedEnv>>();
 	const deploy = async (worktree: string, mode: "ensure" | "redeploy"): Promise<PreparedEnv> => {
 		const [host, config] = await Promise.all([loadHost(), loadConfig(worktree)]);
@@ -113,6 +131,7 @@ export async function openWorld(): Promise<ContainerWorld> {
 		},
 		dispose: async () => {
 			restoreDirs();
+			process.env.PATH = searched;
 			await loopback.cleanup?.();
 			await rm(root, { recursive: true, force: true });
 		},
@@ -175,11 +194,12 @@ export interface OpenedSession {
 export interface PluginInstance {
 	readonly jobs: AsyncJobManager;
 	readonly sessionManager: SessionManager;
-	readonly notices: string[];
+	readonly messages: string[];
 	emit(event: ExtensionEvent): Promise<void>;
+	call(name: string, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<AgentToolResult<unknown>>;
 	exec(params?: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<AgentToolResult<unknown>>;
 	open(params?: Readonly<Record<string, unknown>>): Promise<OpenedSession>;
-	write(params: Readonly<Record<string, unknown>>): Promise<AgentToolResult<unknown>>;
+	steps(id: string, steps: string): Promise<AgentToolResult<unknown>>;
 	readUrl(url: string): Promise<string>;
 	writeUrl(url: string, content: string): Promise<AgentToolResult<unknown>>;
 	close(): Promise<void>;
@@ -190,6 +210,8 @@ export interface PluginOptions {
 	readonly agent?: ExtensionAgentIdentity;
 	readonly jobs?: AsyncJobManager;
 	readonly sessionManager?: SessionManager;
+	readonly terminals?: "loaded" | "missing";
+	readonly ensureEnv?: (cwd: string) => Promise<PreparedEnv>;
 }
 
 export async function startPlugin(world: ContainerWorld, options: PluginOptions = {}): Promise<PluginInstance> {
@@ -203,8 +225,16 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 		displayName: agent.name,
 		kind: agent.kind,
 		parentId: agent.parentId,
-		// SAFETY: the plugin and the registry read only these members of a session that is never messaged.
-		session: { sessionManager, asyncJobManager: jobs, runStartedAt: Date.now() } as unknown as AgentSessionHandle,
+		// SAFETY: omp-actual-terminal and the registry read only these members of a session that is never messaged.
+		session: {
+			sessionManager,
+			asyncJobManager: jobs,
+			runStartedAt: Date.now(),
+			settings: Settings.isolated({}),
+			skills: [],
+			getImageAttachments: () => [],
+			getToolByName: () => undefined,
+		} as unknown as AgentSessionHandle,
 		status: "running",
 	});
 	const runtime: RuntimeActions = new ExtensionRuntime();
@@ -214,21 +244,28 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 		active = [...names];
 	};
 	runtime.getAllTools = () => [];
+	const messages: string[] = [];
+	runtime.sendMessage = (message) => {
+		messages.push(JSON.stringify(message));
+	};
 	const events = new EventBus();
-	const entry = await loadExtensionFromFactory(remoteBuild, cwd, events, runtime, "omp-remote-build");
-	const tools = await loadExtensionFromFactory(
-		(pi) => registerContainerTools(pi, world.ensureEnv),
-		cwd,
-		events,
-		runtime,
-		"container-tools",
-	);
-	const notices: string[] = [];
-	const context: ExtensionContext = stubExtensionContext({
-		ui: Object.assign(
-			createNoOpUIContext(() => false),
-			{ notify: (message: string) => notices.push(message) },
+	const extensions: Extension[] = [];
+	if (options.terminals !== "missing") {
+		const loaded = await bindPreparedExtensions([await importExtensionModule(TERMINAL_PLUGIN, cwd)], cwd, events, runtime);
+		for (const { error } of loaded.errors) throw new Error(error);
+		extensions.push(...loaded.extensions);
+	}
+	extensions.push(
+		await loadExtensionFromFactory(
+			(pi) => registerContainerTools(pi, options.ensureEnv ?? world.ensureEnv),
+			cwd,
+			events,
+			runtime,
+			"container-tools",
 		),
+	);
+	const context: ExtensionContext = stubExtensionContext({
+		ui: createNoOpUIContext(() => false),
 		hasUI: false,
 		cwd,
 		sessionManager,
@@ -246,22 +283,23 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 	};
 	let calls = 0;
 	const emit = async (event: ExtensionEvent): Promise<void> => {
-		for (const extension of [entry, tools]) {
+		for (const extension of extensions) {
 			for (const handler of extension.handlers.get(event.type) ?? []) await handler(event, context);
 		}
 	};
-	const execute = async (name: string, params: unknown, signal?: AbortSignal): Promise<AgentToolResult<unknown>> => {
-		const tool = tools.tools.get(name);
-		if (tool === undefined) throw new Error(`the plugin registered no ${name}`);
+	const call: PluginInstance["call"] = async (name, params, signal) => {
+		const tool = extensions.map((extension) => extension.tools.get(name)).find((candidate) => candidate !== undefined);
+		if (tool === undefined) throw new Error(`no plugin registered ${name}`);
 		return tool.definition.execute(`call-${++calls}`, params, signal, undefined, context);
 	};
-	const exec: PluginInstance["exec"] = (params = {}, signal) => execute("container_exec", { yield_time_ms: 250, ...params }, signal);
+	const exec: PluginInstance["exec"] = (params = {}, signal) => call("container_exec", { yield_time_ms: 250, ...params }, signal);
 	await emit({ type: "session_start" });
 	return {
 		jobs,
 		sessionManager,
-		notices,
+		messages,
 		emit,
+		call,
 		exec,
 		open: async (params) => {
 			const before = new Set(clientPids());
@@ -271,7 +309,7 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 				throw new Error(`container_exec started ${others.length + (pid === undefined ? 0 : 1)} clients`);
 			return { result, pid };
 		},
-		write: (params) => execute("container_write_stdin", params),
+		steps: (id, steps) => call("terminal_steps", { job_id: id, steps }),
 		readUrl: async (url) => {
 			const read = await BUILTIN_TOOLS.read(toolSession);
 			if (read === null) throw new Error("omp has no read tool");

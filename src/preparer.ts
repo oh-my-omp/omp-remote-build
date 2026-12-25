@@ -8,6 +8,8 @@ import type { PreparedEnv } from "./types.ts";
 
 export const PREPARER_AGENT_NAME = "remote-env-preparer";
 
+const TERMINAL_TOOLS = ["terminal_steps", "monitor", "set_on_exit", "list_sessions", "kill_session"] as const;
+
 const reportSchema = z.object({
 	result: z.enum(["success", "partial", "failed"]).describe("success, partial or failed"),
 	toolchain: z.string().describe("languages and versions"),
@@ -36,7 +38,7 @@ export function preparerReportFields(report: PreparerReport): Report {
 	];
 }
 
-const PREPARER_PROMPT = `You prepare a reusable build/test environment image for one software project. The project's files are on the local disk; inspect them with read, grep and glob and never modify them. They are mirrored one-way into a remote Docker container and mounted at its working directory. Run commands in that container with container_exec and container_write_stdin.
+const PREPARER_PROMPT = `You prepare a reusable build/test environment image for one software project. The project's files are on the local disk; inspect them with read, grep and glob and never modify them. They are mirrored one-way into a remote Docker container and mounted at its working directory. Run commands in that container: container_exec opens a shell in it as a terminal and returns its job_id; terminal_steps types commands, presses keys and waits in that terminal; monitor wakes you when a long command prints what you wait for; set_on_exit wakes you when the terminal ends; list_sessions lists your open terminals; kill_session ends one; read term://<job_id> shows its full history.
 
 Goal: a project-level image that holds every dependency needed to build, test and run the project, and none of its code; the code always comes from the mount. When your final report has result: success, the plugin publishes your last successful Dockerfile and bootstrap command into the project (.omp/remote-build.Dockerfile and the dockerfile and bootstrap fields of .omp/remote-build.json) and your report to .omp/remote-build.preparer.md. Every worktree and build host with these files reuses or rebuilds the image from them without preparing again. Do not write these files yourself.
 
@@ -85,7 +87,7 @@ export async function runPreparer(
 			name: PREPARER_AGENT_NAME,
 			description: tr("Prepares a reusable project environment image for remote-build", "为 remote-build 准备可复用的项目环境镜像"),
 			systemPrompt: PREPARER_PROMPT,
-			tools: ["read", "grep", "glob", "web_search"],
+			tools: ["read", "grep", "glob", "web_search", ...TERMINAL_TOOLS],
 			source: "bundled",
 		},
 		task,
@@ -103,7 +105,10 @@ export async function runPreparer(
 		outputSchema: PREPARER_OUTPUT_SCHEMA,
 		outputSchemaMode: "strict",
 		outputSchemaSource: "caller",
-		preloadedExtensionPaths: [fileURLToPath(new URL("./index.ts", import.meta.url))],
+		preloadedExtensionPaths: [
+			fileURLToPath(import.meta.resolve("omp-actual-terminal/src/index.ts")),
+			fileURLToPath(new URL("./index.ts", import.meta.url)),
+		],
 		signal,
 	});
 	if (result.exitCode !== 0 || result.error || result.aborted) {

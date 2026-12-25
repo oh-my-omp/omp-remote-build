@@ -17,7 +17,7 @@ const exitCodes: ToolTopic = {
 	body: [
 		"# Exit codes",
 		"",
-		"A container PTY runs through the local `km` client, and km always exits 0: the transport's exit code belongs to the local client only, never to the command you ran.",
+		"A container session runs the local `km` client, and km always exits 0. An `exit_code`, a signal or an `abnormal_return` reported for the session, by any tool or at its `term://` address, is that client's, never a command's in the container.",
 		"",
 		"Read a command's exit code from the container shell output instead, e.g. run `echo $?` right after the command.",
 	].join("\n"),
@@ -25,42 +25,25 @@ const exitCodes: ToolTopic = {
 
 const TOOL_DOCS = {
 	container_exec: {
-		body: "Open an interactive shell PTY in this worktree's remote-build container to run project commands.",
+		body: "Open a shell terminal in this worktree's remote-build container to run project commands.",
 		topics: {
 			sessions: {
 				when: "before continuing, listing or ending container sessions",
 				body: [
 					"# Container sessions",
 					"",
-					"Every `container_exec` call opens a new PTY in the container's shell and returns its `job_id` and `terminal_url` (`term://<job_id>`). At most 64 of your container sessions can be open; the next call is refused until one closes.",
+					"Every `container_exec` call opens a new shell in the container as a terminal of omp-actual-terminal and returns its `job_id` and `terminal_url`. Operate it by that `job_id` with the same tools as a terminal that `bash` opened with `pty: true`:",
 					"",
-					"- Only the agent that opened a session writes to it or ends it; every agent of the conversation can read it.",
-					"- Continue a session with `container_write_stdin`, or send one line with `write term://<job_id>` (Enter is appended unless the text ends in CR or LF).",
-					"- `read term://<job_id>` shows a session; `read term://` lists the conversation's terminals, local and container, open and closed.",
-					"- `write term://<job_id>/kill` ends a session and returns its final screen.",
-					"- Container sessions have no exit wake and no monitor: poll with `container_write_stdin`.",
+					"- `terminal_steps` types lines, presses keys and waits; syntax: `help://terminal_steps/operations`.",
+					"- `monitor` wakes you when matching output appears or the session ends; see `help://monitor/subscription`.",
+					"- `set_on_exit` arms or disarms a wake for the end of the session.",
+					"- `list_sessions` lists your open terminals, container sessions and local ones together.",
+					"- `kill_session` ends the session.",
+					"- `read term://<job_id>` shows its history and screen, also after it closed; every agent of the conversation can read it, only you can operate it.",
 					"",
-					"A session closes when its `km` client ends, when it is killed, and when your run ends: for a subagent each time it hands over a result, for the main agent when the conversation ends or is switched. `remote_env_init` and `remote_env_build_image` recreate the container, which also ends every open session.",
+					"Container sessions and local terminals share one limit of 64 open terminals per agent.",
 					"",
-					"A closed session takes no more input. Its history and final screen stay readable at `term://<job_id>`, also after the conversation is resumed.",
-				].join("\n"),
-			},
-			"exit-codes": exitCodes,
-		},
-	},
-	container_write_stdin: {
-		body: "Send input to an open container PTY by its container_exec job_id, or poll its screen.",
-		topics: {
-			input: {
-				when: "before combining input kinds or polling a session",
-				body: [
-					"# Input and polling",
-					"",
-					"- `text`, `special_key` and `enter` combine in one call and are written in that order.",
-					"- `raw_base64` sends raw bytes on its own and cannot be combined with the other input kinds.",
-					"- Omit every input to poll an open session: the call only collects the screen within the attachment window.",
-					"- One line of input can also be sent with `write term://<job_id>`.",
-					"- A closed session refuses input and polling; read its record at `term://<job_id>`.",
+					"A session closes when its `km` client ends (e.g. you type `exit`), when it is killed, and when your run ends: for a subagent each time it hands over a result, for the main agent when the conversation ends or is switched. `remote_env_init` and `remote_env_build_image` recreate the container, which also ends every open session.",
 				].join("\n"),
 			},
 			"exit-codes": exitCodes,

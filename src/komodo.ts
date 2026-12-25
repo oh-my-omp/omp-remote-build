@@ -540,24 +540,22 @@ export async function containerRunning(host: HostConfig, name: string): Promise<
 
 export interface ExecTransport {
 	readonly env: Readonly<Record<string, string>>;
-	command(): readonly string[];
-	started(): void;
+	open<T>(start: (command: readonly string[]) => Promise<T>): Promise<T>;
 }
 
 export async function execTransport(host: HostConfig, container: string, shell: string): Promise<ExecTransport> {
 	const endpoint = await loadEndpoint(host);
 	return {
 		env: { KOMODO_CLI_HOST: endpoint.host, KOMODO_CLI_KEY: endpoint.key, KOMODO_CLI_SECRET: endpoint.secret },
-		command: () => [
-			host.bin.km,
-			"exec",
-			"--server",
-			host.komodo.server,
-			...(recreatedContainers.has(container) ? ["--recreate"] : []),
-			container,
-			shell,
-		],
-		started: () => void recreatedContainers.delete(container),
+		open: async (start) => {
+			const recreate = recreatedContainers.delete(container);
+			try {
+				return await start([host.bin.km, "exec", "--server", host.komodo.server, ...(recreate ? ["--recreate"] : []), container, shell]);
+			} catch (error) {
+				if (recreate) recreatedContainers.add(container);
+				throw error;
+			}
+		},
 	};
 }
 

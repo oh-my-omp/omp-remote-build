@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Message, Context as ModelContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -17,13 +16,22 @@ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "@o
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { registerContainerTools } from "../src/container-tools.ts";
-import { alive, type ContainerWorld, clientPids, field, gone, openWorld, TERMINAL_ID, waitFor } from "./container-world.ts";
+import {
+	alive,
+	type ContainerWorld,
+	clientPids,
+	field,
+	gone,
+	openWorld,
+	TERMINAL_ID,
+	TERMINAL_PLUGIN,
+	waitFor,
+} from "./container-world.ts";
 
 const PROVIDER = "containerproof";
 const API = "containerproof-mock";
 const MODEL = "scripted";
-const TERMINAL_PLUGIN = fileURLToPath(import.meta.resolve("omp-actual-terminal/src/index.ts"));
-const CONTAINER_TOOLS = ["container_exec", "container_write_stdin"];
+const TERMINAL_TOOLS = ["terminal_steps", "monitor", "list_sessions", "kill_session"];
 const OUTPUT_SCHEMA = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
 
 const YIELD_DONE: MockResponse = { content: [{ type: "toolCall", name: "yield", arguments: { data: { ok: true } } }] };
@@ -38,7 +46,7 @@ const AGENT: AgentDefinition = {
 	name: "scripted",
 	description: "A scripted subagent",
 	systemPrompt: "Execute the assigned steps and call yield when finished.",
-	tools: ["bash", "write_stdin", "write", ...CONTAINER_TOOLS],
+	tools: ["bash", "write", "container_exec", ...TERMINAL_TOOLS],
 	model: [`${PROVIDER}/${MODEL}`],
 	source: "bundled",
 };
@@ -132,7 +140,7 @@ async function start(script: Script, options: RunOptions = {}): Promise<HostRun>
 				error: null,
 				factory: (pi) => {
 					registerContainerTools(pi, world.ensureEnv);
-					pi.on("session_start", () => pi.setActiveTools([...new Set([...pi.getActiveTools(), ...CONTAINER_TOOLS])]));
+					pi.on("session_start", () => pi.setActiveTools([...new Set([...pi.getActiveTools(), "container_exec"])]));
 				},
 			},
 		],
@@ -202,7 +210,7 @@ describe("a subagent run by omp's executor", () => {
 		expect(pids).toHaveLength(1);
 		for (const pid of pids) expect(await gone(pid)).toBe(true);
 		expect(result.handedOffJobs ?? []).toEqual([]);
-		expect(row).toMatchObject({ type: "extension", ownerId: "Main", holdsRun: false });
+		expect(row).toMatchObject({ label: expect.stringContaining("Container rb-") });
 		expect(run.jobs.getRunningJobs()).toEqual([]);
 		expect(run.jobs.getAllJobs({ ownerId: run.id })).toEqual([]);
 	}, 20_000);
@@ -229,7 +237,8 @@ describe("a subagent run by omp's executor", () => {
 		for (const pid of pids) expect(await gone(pid)).toBe(true);
 		expect(result.handedOffJobs ?? []).toEqual([]);
 		expect(run.jobs.getRunningJobs()).toEqual([]);
-		expect(opened).toStartWith("[running] job_id: ");
+		expect(field(opened, "job_id")).toMatch(TERMINAL_ID);
+		expect(opened).toContain("note: km always exits 0");
 	}, 20_000);
 
 	test("leaves no client when its run fails without a result", async () => {
@@ -287,12 +296,12 @@ describe("a subagent run by omp's executor", () => {
 				case 3:
 					reminded = context.messages.some((message) => message.role === "developer" && /Reminder 1 of/.test(messageText(message)));
 					outputs.push(String(pids.every(alive)));
-					return call("container_write_stdin", { job_id: id, text: "sleep 0.4; echo waited-$((40+2))", enter: true, yield_time_ms: 900 });
+					return call("terminal_steps", { job_id: id, steps: "line sleep 0.4; echo waited-$((40+2))\nidle 700ms" });
 				case 4:
-					outputs.push(lastResult(context, "container_write_stdin"));
-					return call("container_write_stdin", { job_id: id, text: "exit", enter: true, yield_time_ms: 5_000 });
+					outputs.push(lastResult(context, "terminal_steps"));
+					return call("terminal_steps", { job_id: id, steps: "line exit\nexit" });
 				default:
-					outputs.push(lastResult(context, "container_write_stdin"));
+					outputs.push(lastResult(context, "terminal_steps"));
 					return YIELD_DONE;
 			}
 		});
@@ -374,9 +383,46 @@ describe("a subagent run by omp's executor", () => {
 		expect(await waitFor(() => ref()?.status === "idle", 10_000)).toBe(true);
 	}, 40_000);
 
-	test("lists a container session and a local terminal of one agent under different ids of the same address", async () => {
+	test("is woken by a monitor on its container session, reads the output and ends the session with kill_session", async () => {
+		let id: string | undefined;
+		let pids: number[] = [];
+		let noticed = "";
+		let killed = "";
+		const run = await start((turn, context) => {
+			switch (turn) {
+				case 1:
+					return OPEN;
+				case 2:
+					id = field(lastResult(context, "container_exec"), "job_id");
+					pids = clientPids();
+					return call("monitor", { job_id: id, condition: "^woke-42$", max_returns: 1 });
+				case 3:
+					return call("terminal_steps", { job_id: id, steps: "line sleep 2; echo woke-$((40+2))" });
+				case 4:
+					return call("bash", { command: "sleep 3" });
+				case 5:
+					noticed = context.messages
+						.filter((message) => message.role !== "toolResult")
+						.map(messageText)
+						.join("\n");
+					return call("kill_session", { job_id: id });
+				default:
+					killed = lastResult(context, "kill_session");
+					return YIELD_DONE;
+			}
+		});
+		expect((await run.result).exitCode).toBe(0);
+		expect(noticed).toContain("woke-42");
+		expect(noticed).toContain(id ?? "no container session");
+		expect(killed).toStartWith("[killed]");
+		expect(pids).toHaveLength(1);
+		for (const pid of pids) expect(alive(pid)).toBe(false);
+	}, 30_000);
+
+	test("lists a container session beside a local terminal, each operated under its own id", async () => {
 		let container = "";
 		let local = "";
+		let listed = "";
 		let written = "";
 		const run = await start((turn, context) => {
 			switch (turn) {
@@ -387,6 +433,9 @@ describe("a subagent run by omp's executor", () => {
 					return call("bash", { command: "sleep 600", pty: true, title: "local", yield_time_ms: 250 });
 				case 3:
 					local = field(lastResult(context, "bash"), "job_id") ?? "";
+					return call("list_sessions", {});
+				case 4:
+					listed = lastResult(context, "list_sessions");
 					return call("write", { path: `term://${container}`, content: "echo addressed-$((40+2))" });
 				default:
 					written = lastResult(context, "write");
@@ -397,6 +446,9 @@ describe("a subagent run by omp's executor", () => {
 		expect(container).toMatch(TERMINAL_ID);
 		expect(local).toMatch(TERMINAL_ID);
 		expect(container).not.toBe(local);
+		expect(listed).toContain("terminals (2 open)");
+		expect(listed).toMatch(new RegExp(`${container} +"Container rb-`));
+		expect(listed).toMatch(new RegExp(`${local} +"local"`));
 		expect(written).toContain("addressed-42");
 	}, 20_000);
 });

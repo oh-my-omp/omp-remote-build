@@ -237,6 +237,12 @@ function expectNoSecretValues(error: RemoteBuildError): void {
 	expect(rendered).not.toContain("S-test");
 }
 
+const ARGV = ["km", "exec", "--server", "stub-server"];
+
+async function opened(host: HostConfig, container: string): Promise<readonly string[]> {
+	return (await execTransport(host, container, "bash")).open(async (command) => command);
+}
+
 test("komodoReachable authenticates with OpenBao values and execTransport builds the km argv", async () => {
 	const stub = serve();
 	const f = fixture(stub.url);
@@ -253,7 +259,7 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 		expect(seen.secret).toBe("S-test");
 
 		const transport = await execTransport(f.host, "rb-test", "bash");
-		expect(transport.command()).toEqual(["km", "exec", "--server", "stub-server", "rb-test", "bash"]);
+		expect(await transport.open(async (command) => command)).toEqual([...ARGV, "rb-test", "bash"]);
 		expect(transport.env).toEqual({
 			KOMODO_CLI_HOST: stub.url,
 			KOMODO_CLI_KEY: "K-test",
@@ -265,7 +271,7 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 	}
 });
 
-test("the first km client started after a redeploy replaces the km terminal, later ones reuse it", async () => {
+test("after a redeploy one km client replaces the km terminal, also while it is still opening, and a failed open leaves that to the next", async () => {
 	const spec: ContainerSpec = { name: "rb-recreated", image: "img:test", workdir: null, mounts: [], env: {} };
 	const stub = serveDeployment(spec);
 	const f = fixture(stub.url);
@@ -273,15 +279,38 @@ test("the first km client started after a redeploy replaces the km terminal, lat
 		await ensureContainer(f.host, spec, "redeploy");
 		expect(stub.types).toContain("Deploy");
 
-		const untouched = await execTransport(f.host, "rb-untouched", "bash");
-		expect(untouched.command()).toEqual(["km", "exec", "--server", "stub-server", "rb-untouched", "bash"]);
-		untouched.started();
+		const recreating = [...ARGV, "--recreate", spec.name, "bash"];
+		const reusing = [...ARGV, spec.name, "bash"];
+		expect(await opened(f.host, "rb-untouched")).toEqual([...ARGV, "rb-untouched", "bash"]);
 		const [first, second] = await Promise.all([execTransport(f.host, spec.name, "bash"), execTransport(f.host, spec.name, "bash")]);
-		const recreating = ["km", "exec", "--server", "stub-server", "--recreate", spec.name, "bash"];
-		expect(first.command()).toEqual(recreating);
-		expect(second.command()).toEqual(recreating);
-		first.started();
-		expect(second.command()).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
+		const pending = Promise.withResolvers<void>();
+		const commands: (readonly string[])[] = [];
+		const failing = first.open(async (command) => {
+			commands.push(command);
+			await pending.promise;
+		});
+		await second.open(async (command) => void commands.push(command));
+		expect(commands).toEqual([recreating, reusing]);
+
+		pending.reject(new Error("no terminal opened"));
+		await expect(failing).rejects.toThrow("no terminal opened");
+		expect(await opened(f.host, spec.name)).toEqual(recreating);
+		expect(await opened(f.host, spec.name)).toEqual(reusing);
+	} finally {
+		stub.stop();
+	}
+});
+
+test("a redeploy while a km client is opening makes the next one replace the km terminal again", async () => {
+	const spec: ContainerSpec = { name: "rb-redeployed", image: "img:test", workdir: null, mounts: [], env: {} };
+	const stub = serveDeployment(spec);
+	const f = fixture(stub.url);
+	try {
+		await ensureContainer(f.host, spec, "redeploy");
+		const transport = await execTransport(f.host, spec.name, "bash");
+		await transport.open(() => ensureContainer(f.host, spec, "redeploy"));
+		expect(await opened(f.host, spec.name)).toEqual([...ARGV, "--recreate", spec.name, "bash"]);
+		expect(await opened(f.host, spec.name)).toEqual([...ARGV, spec.name, "bash"]);
 	} finally {
 		stub.stop();
 	}
@@ -294,14 +323,7 @@ test("ensure on a running unchanged container keeps the existing km terminal", a
 	try {
 		await ensureContainer(f.host, spec, "ensure");
 		expect(stub.types).not.toContain("Deploy");
-		expect((await execTransport(f.host, spec.name, "bash")).command()).toEqual([
-			"km",
-			"exec",
-			"--server",
-			"stub-server",
-			spec.name,
-			"bash",
-		]);
+		expect(await opened(f.host, spec.name)).toEqual([...ARGV, spec.name, "bash"]);
 	} finally {
 		stub.stop();
 	}
