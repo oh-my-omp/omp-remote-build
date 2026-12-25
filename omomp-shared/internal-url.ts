@@ -1,9 +1,12 @@
 // `registerInternalScheme` stamps the brand on the passed handler object with
 // `Object.defineProperty`, so the handler must be extensible (not frozen).
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 import type { InternalUrlRouter, ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
 
 const OWNER_BRAND = Symbol.for("omomp-shared/internal-url");
 const TOOL_HUB_SYMBOL = Symbol.for("omomp-shared/tool-hub");
+const SESSION_TOPICS_SYMBOL = Symbol.for("omomp-shared/session-tool-topics");
+const OWN_TOPICS_SYMBOL = Symbol.for("omomp-shared/tool-own-topics");
 
 export type SchemeHolder = { readonly kind: "owner"; readonly id: string } | { readonly kind: "unbranded" };
 
@@ -127,6 +130,87 @@ export function resolveToolTopic(tool: string, topic: string): { doc: ToolTopicD
 
 export function getToolTopicInjections(): ToolTopicDoc[] {
 	return collectDocs().filter((doc) => doc.inject !== undefined && doc.inject.length > 0);
+}
+
+export type ToolTopicSession = Pick<AgentSession, "getToolByName">;
+
+type SessionTool = NonNullable<ReturnType<ToolTopicSession["getToolByName"]>>;
+
+export interface SessionToolTopicsResult {
+	readonly missingTools: readonly string[];
+	readonly rejectedTopics: readonly { readonly tool: string; readonly topic: string }[];
+}
+
+type OwnerDocs = Map<string, readonly ToolTopicDoc[]>;
+
+interface SessionTopics {
+	readonly byOwner: OwnerDocs;
+	added(tool: string): Record<string, string>;
+}
+
+function sessionTopicsOf(session: ToolTopicSession): SessionTopics {
+	const existing: unknown = Reflect.get(globalThis, SESSION_TOPICS_SYMBOL);
+	let bySession: WeakMap<ToolTopicSession, SessionTopics>;
+	if (existing instanceof WeakMap) {
+		bySession = existing as typeof bySession;
+	} else {
+		bySession = new WeakMap();
+		Reflect.set(globalThis, SESSION_TOPICS_SYMBOL, bySession);
+	}
+	let topics = bySession.get(session);
+	if (topics === undefined) {
+		const byOwner: OwnerDocs = new Map();
+		topics = { byOwner, added: (tool) => withAddedTopics({}, byOwner, tool) };
+		bySession.set(session, topics);
+	}
+	return topics;
+}
+
+function withAddedTopics(topics: Record<string, string>, byOwner: OwnerDocs, tool: string): Record<string, string> {
+	for (const docs of byOwner.values()) {
+		for (const doc of docs) {
+			if (doc.tool !== tool || Object.hasOwn(topics, doc.topic)) continue;
+			Object.defineProperty(topics, doc.topic, { get: () => renderDocBody(doc), enumerable: true, configurable: true });
+		}
+	}
+	return topics;
+}
+
+function serveAddedTopics(tool: SessionTool, name: string, byOwner: OwnerDocs): void {
+	const native = tool.docTopics;
+	if (native !== undefined && Object.hasOwn(native, OWN_TOPICS_SYMBOL)) return;
+	const own = () => native?.call(tool);
+	const docTopics = () => withAddedTopics(Object.defineProperties({}, Object.getOwnPropertyDescriptors(own() ?? {})), byOwner, name);
+	Object.defineProperty(docTopics, OWN_TOPICS_SYMBOL, { value: own });
+	Object.defineProperty(tool, "docTopics", { value: docTopics, enumerable: true, writable: true, configurable: true });
+}
+
+export function addSessionToolTopics(session: ToolTopicSession, owner: string, docs: readonly ToolTopicDoc[]): SessionToolTopicsResult {
+	const { byOwner } = sessionTopicsOf(session);
+	byOwner.delete(owner);
+
+	const accepted: ToolTopicDoc[] = [];
+	const missingTools: string[] = [];
+	const rejectedTopics: { tool: string; topic: string }[] = [];
+	for (const [name, toolDocs] of Map.groupBy(docs, (doc) => doc.tool)) {
+		const tool = session.getToolByName(name);
+		if (tool === undefined) {
+			missingTools.push(name);
+			continue;
+		}
+		serveAddedTopics(tool, name, byOwner);
+		const taken = new Set(Object.keys(tool.docTopics?.() ?? {}));
+		for (const doc of toolDocs) {
+			if (taken.has(doc.topic)) {
+				rejectedTopics.push({ tool: name, topic: doc.topic });
+				continue;
+			}
+			taken.add(doc.topic);
+			accepted.push(cloneDoc(doc));
+		}
+	}
+	byOwner.set(owner, accepted);
+	return { missingTools, rejectedTopics };
 }
 
 export function toDocTopics(docs: readonly ToolTopicDoc[]): () => Record<string, string> {

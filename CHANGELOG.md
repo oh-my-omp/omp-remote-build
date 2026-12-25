@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the shared copies of `context-delta.ts`, `internal-url.ts`, `tool-entry.ts` to oh-my-omp/shared@b91d813.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
