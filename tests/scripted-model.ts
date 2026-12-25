@@ -65,6 +65,10 @@ export function lastResult(context: ModelContext, toolName: string): string {
 	return messageText(context.messages.findLast((message) => message.role === "toolResult" && message.toolName === toolName));
 }
 
+export function conversationText(context: ModelContext): string {
+	return context.messages.map(messageText).join("\n");
+}
+
 export function offeredTools(context: ModelContext): readonly string[] {
 	return (context.tools ?? []).map((tool) => tool.name);
 }

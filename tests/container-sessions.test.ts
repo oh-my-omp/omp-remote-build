@@ -158,6 +158,13 @@ describe("the terminal tools on a container session", () => {
 		expect(await waitFor(() => main.messages.some((message) => message.includes(id)), 6_000)).toBe(true);
 	}, 15_000);
 
+	test("writing to its term:// address types into the container shell", async () => {
+		const main = await plugin();
+		const id = idOf((await main.open()).result);
+		await main.writeUrl(`term://${id}`, "echo addressed-$((40+2))\n");
+		expect(await waitFor(async () => (await main.readUrl(`term://${id}`)).includes("addressed-42"), 5_000)).toBe(true);
+	});
+
 	test("writing to its term:// kill address returns after the km client is gone", async () => {
 		const main = await plugin();
 		const { result, pid } = await main.open({ input: "echo ended-$((40+2))\n" });
@@ -174,8 +181,8 @@ describe("the terminal tools on a container session", () => {
 		const worker = await plugin({ agent: subagent("0-Worker"), jobs: main.jobs, sessionManager: main.sessionManager });
 		const { result, pid } = await main.open({ input: "echo mine-$((40+2))\n" });
 		const id = idOf(result);
-		await expect(worker.steps(id, "line id")).rejects.toThrow(/not_terminal_owner: .*agent Main/);
-		await expect(worker.call("kill_session", { job_id: id })).rejects.toThrow(/not_terminal_owner/);
+		await expect(worker.writeUrl(`term://${id}`, "id\n")).rejects.toThrow(/not_terminal_owner: .*agent Main/);
+		await expect(worker.writeUrl(`term://${id}/kill`, "")).rejects.toThrow(/not_terminal_owner/);
 		expect(alive(pid)).toBe(true);
 		expect(await worker.readUrl(`term://${id}`)).toContain("mine-42");
 	});
