@@ -43,7 +43,7 @@ const TOOL_DOCS = {
 					"",
 					"Container sessions and local terminals share one limit of 64 open terminals per agent.",
 					"",
-					"A session closes when its `km` client ends (e.g. you type `exit`), when it is killed, and when your run ends: for a subagent each time it hands over a result, for the main agent when the conversation ends or is switched. `remote_env_init` and `remote_env_build_image` recreate the container, which also ends every open session.",
+					"A session closes when its `km` client ends (e.g. you type `exit`), when it is killed, and when your run ends: for a subagent each time it hands over a result, fails or is cancelled, for the main agent when the conversation ends, is switched or is branched. `remote_env_init` and `remote_env_build_image` recreate the container, which also ends every open session.",
 				].join("\n"),
 			},
 			"exit-codes": exitCodes,

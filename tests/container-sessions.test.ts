@@ -150,6 +150,26 @@ describe("the terminal tools on a container session", () => {
 		expect(record).toMatch(/closed: killed/);
 	});
 
+	test("set_on_exit wakes the agent when the session ends on its own", async () => {
+		const main = await plugin();
+		const id = idOf((await main.open()).result);
+		expect((await main.call("set_on_exit", { job_id: id, on_exit: "wake" })).details).toMatchObject({ job_id: id });
+		await main.steps(id, "line sleep 2; exit");
+		expect(main.messages).toEqual([]);
+		expect(await waitFor(() => main.messages.some((message) => message.includes(id)), 6_000)).toBe(true);
+	}, 15_000);
+
+	test("writing to its term:// kill address returns after the km client is gone", async () => {
+		const main = await plugin();
+		const { result, pid } = await main.open({ input: "echo ended-$((40+2))\n" });
+		const id = idOf(result);
+		await main.writeUrl(`term://${id}/kill`, "");
+		expect(alive(pid)).toBe(false);
+		const record = await main.readUrl(`term://${id}`);
+		expect(record).toContain("ended-42");
+		expect(record).toMatch(/closed: killed/);
+	});
+
 	test("another agent reads the session and cannot operate it", async () => {
 		const main = await plugin();
 		const worker = await plugin({ agent: subagent("0-Worker"), jobs: main.jobs, sessionManager: main.sessionManager });
