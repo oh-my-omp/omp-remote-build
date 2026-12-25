@@ -36,6 +36,10 @@ export function envIdFor(root: string): EnvId {
 	return idFor(root) as EnvId;
 }
 
+export function containerNameFor(id: EnvId): string {
+	return `rb-${id}`;
+}
+
 export function projectIdFor(mainRoot: string): ProjectId {
 	return idFor(mainRoot) as ProjectId;
 }
@@ -66,7 +70,7 @@ export async function prepareEnv(root: string, config: RemoteBuildConfig): Promi
 	for (const [target, source] of Object.entries(config.containerFiles)) {
 		await writeRemoteFile(host, `${remotePath}/${target}`, { kind: "file", path: join(root, source) });
 	}
-	const env: PreparedEnv = { id, root, remotePath, mutagenSession: session, container: `rb-${id}`, config, host };
+	const env: PreparedEnv = { id, root, remotePath, mutagenSession: session, container: containerNameFor(id), config, host };
 	if (config.imageSource.kind === "configured") {
 		await ensureContainer(host, envContainerSpec(env, config.imageSource.image), "ensure");
 	}

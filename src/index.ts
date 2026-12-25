@@ -1,20 +1,21 @@
 import type { Stats } from "node:fs";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAgentIdentity, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { applyActiveTools } from "../omomp-shared/active-tools.ts";
 import { createDeltaStream, type Delta } from "../omomp-shared/context-delta.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { CONFIG_PATH, loadConfig } from "./config.ts";
+import { subagentGuide } from "./container-command.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { humanErrorMessage, RemoteBuildError } from "./diagnostics.ts";
-import { checkHost, envIdFor, isMainCheckout, prepareEnv, worktreeRoot } from "./environment.ts";
+import { checkHost, containerNameFor, envIdFor, isMainCheckout, prepareEnv, worktreeRoot } from "./environment.ts";
 import { loadHost } from "./host.ts";
 import { registerInitTools } from "./init.ts";
 import { findSession, flush } from "./mutagen.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
 import { createRemoteBuildStatus } from "./status.ts";
-import type { EnvState, PreparedEnv, RemoteBuildConfig } from "./types.ts";
+import type { EnvState, HostConfig, PreparedEnv, RemoteBuildConfig } from "./types.ts";
 
 const WORKTREE_COMMAND = /^\/(?:wt|worktree)(?:\s|$)/;
 
@@ -38,8 +39,6 @@ const NON_WRITING_TOOLS: Record<string, true> = {
 	list_sessions: true,
 	remote_env_build_image: true,
 };
-
-const CONTAINER_TOOLS = ["container_exec"];
 
 const PLUGIN_TOOLS: Record<string, true> = {
 	container_exec: true,
@@ -96,6 +95,34 @@ export default function remoteBuild(pi: ExtensionAPI) {
 		}
 	};
 
+	const beginIfSynced = async (project: Project): Promise<void> => {
+		if (await isMainCheckout(project.root)) return;
+		if (await findSession(await loadHost(), envIdFor(project.root))) void begin(project.root, project.config).catch(() => {});
+	};
+
+	const adoptForCommand = async (cwd: string, command: unknown): Promise<void> => {
+		const project = await projectConfig(cwd);
+		if (project === undefined || typeof command !== "string") return;
+		if (command.includes(containerNameFor(envIdFor(project.root)))) await beginIfSynced(project);
+	};
+
+	const containerGuide = async (agent: ExtensionAgentIdentity, project: Project): Promise<string | undefined> => {
+		if (agent.kind !== "sub" || agent.name === PREPARER_AGENT_NAME) return undefined;
+		if (stateFor(project.root) === undefined && (await isMainCheckout(project.root))) return undefined;
+		let host: HostConfig;
+		try {
+			host = await loadHost();
+		} catch (error) {
+			return `Project commands cannot run in this worktree's remote-build container: ${errorMessage(error)}`;
+		}
+		return subagentGuide({
+			ssh: host.ssh,
+			container: containerNameFor(envIdFor(project.root)),
+			shell: project.config.shell,
+			workdir: project.config.workdir,
+		});
+	};
+
 	registerContainerTools(pi, ensureEnv);
 	const status = createRemoteBuildStatus();
 	registerInitTools(pi, ensureEnv, status);
@@ -129,7 +156,11 @@ export default function remoteBuild(pi: ExtensionAPI) {
 		}
 		reconciledCwd = availability.cwd;
 		const unavailable = [...baseline].filter((name) => !available.includes(name));
-		return unavailable.length === 0 ? { kind: "none" } : { kind: "text", body: unavailableBody(unavailable, availability) };
+		const parts: string[] = [];
+		if (unavailable.length > 0) parts.push(unavailableBody(unavailable, availability));
+		const guide = availability.kind === "project" ? await containerGuide(ctx.agent, availability.project) : undefined;
+		if (guide !== undefined) parts.push(guide);
+		return parts.length === 0 ? { kind: "none" } : { kind: "text", body: parts.join("\n\n") };
 	};
 
 	const warnToolsFailed = (ctx: ExtensionContext, error: unknown): void => {
@@ -196,8 +227,8 @@ export default function remoteBuild(pi: ExtensionAPI) {
 		if (project === undefined) return;
 		if (ctx.agent.kind === "sub" && isIsolatedSubagent(ctx)) {
 			void begin(project.root, project.config).catch(() => {});
-		} else if (!(await isMainCheckout(project.root)) && (await findSession(await loadHost(), envIdFor(project.root)))) {
-			void begin(project.root, project.config).catch(() => {});
+		} else {
+			await beginIfSynced(project);
 		}
 	});
 
@@ -207,6 +238,9 @@ export default function remoteBuild(pi: ExtensionAPI) {
 			if (!availableTools(availability).includes(event.toolName)) {
 				return { block: true, reason: unavailableBody([event.toolName], availability) };
 			}
+		}
+		if (event.toolName === "bash" && stateFor(ctx.cwd) === undefined) {
+			await adoptForCommand(ctx.cwd, event.input.command).catch(() => {});
 		}
 		const state = stateFor(ctx.cwd);
 		if (state === undefined || state.kind === "ready") return undefined;
@@ -224,7 +258,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 			const state = stateFor(ctx.cwd);
 			if (state?.kind === "ready") await flush(state.env.host, state.env.mutagenSession);
 		}
-		if (ctx.sessionManager.getCwd() === reconciledCwd) return undefined;
+		if (ctx.sessionManager.getCwd() === reconciledCwd && event.toolName !== "remote_env_init") return undefined;
 		try {
 			return deltas.afterTools(ctx, await reconcile(ctx));
 		} catch (error) {
@@ -343,7 +377,7 @@ async function projectConfig(cwd: string): Promise<Project | undefined> {
 }
 
 type Availability =
-	| { readonly kind: "project"; readonly cwd: string; readonly tools: readonly string[] }
+	| { readonly kind: "project"; readonly cwd: string; readonly tools: readonly string[]; readonly project: Project }
 	| { readonly kind: "outside"; readonly cwd: string }
 	| { readonly kind: "invalid"; readonly cwd: string; readonly error: string };
 
@@ -356,8 +390,20 @@ async function availabilityFor(ctx: ExtensionContext): Promise<Availability> {
 		return { kind: "invalid", cwd, error: humanErrorMessage(error) };
 	}
 	if (project === undefined) return { kind: "outside", cwd };
-	const tools = [...CONTAINER_TOOLS, ctx.agent.name === PREPARER_AGENT_NAME ? "remote_env_build_image" : "remote_env_init"];
-	return { kind: "project", cwd, tools };
+	return { kind: "project", cwd, tools: projectTools(ctx.agent), project };
+}
+
+function projectTools(agent: ExtensionAgentIdentity): readonly string[] {
+	switch (agent.kind) {
+		case "main":
+			return ["container_exec", "remote_env_init"];
+		case "sub":
+			return [agent.name === PREPARER_AGENT_NAME ? "remote_env_build_image" : "remote_env_init"];
+		default: {
+			const unreachable: never = agent.kind;
+			return unreachable;
+		}
+	}
 }
 
 function availableTools(availability: Availability): readonly string[] {
@@ -378,8 +424,7 @@ function unavailableBody(tools: readonly string[], availability: Availability): 
 	let reason: string;
 	switch (availability.kind) {
 		case "project":
-			reason = "they do not apply to this agent";
-			break;
+			return `These remote-build tools are not for this agent: ${tools.join(", ")}. Calls to them are refused.`;
 		case "outside":
 			reason = `the current directory ${availability.cwd} is not inside a project whose worktree root has a valid ${CONFIG_PATH}`;
 			break;

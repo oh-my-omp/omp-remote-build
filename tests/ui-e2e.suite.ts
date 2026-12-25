@@ -51,7 +51,7 @@ const REPLAY_BUILD_TAIL = `#4 [1/2] FROM ui-e2e/base\n#5 [2/2] RUN apk add make\
 const REPLAY_FIELDS: readonly ReportField[] = [
 	field("image", lineValue(`${REPLAY_IMAGE} built`)),
 	field("build_output_tail", tailValue(REPLAY_BUILD_TAIL)),
-	field("container", lineValue(`rb-work-0123456789 recreated from ${REPLAY_IMAGE}; earlier container sessions have ended`)),
+	field("container", lineValue(`rb-work-0123456789 recreated from ${REPLAY_IMAGE}; what ran in the old one has ended`)),
 	field("bootstrap", lineValue("none")),
 	field("candidate", lineValue("this Dockerfile and bootstrap are published when your final report has result: success")),
 ];

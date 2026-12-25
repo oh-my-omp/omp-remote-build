@@ -1,5 +1,6 @@
+import { spyOn } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,11 +20,11 @@ import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
 import { stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { loadConfig } from "../src/config.ts";
 import { registerContainerTools } from "../src/container-tools.ts";
-import { envContainerSpec, envIdFor } from "../src/environment.ts";
-import { loadHost } from "../src/host.ts";
+import { envContainerSpec, prepareEnv } from "../src/environment.ts";
 import { ensureContainer } from "../src/komodo.ts";
 import type { PreparedEnv } from "../src/types.ts";
 import { LOOPBACK_IMAGE, startLoopbackHost } from "./loopback-host.ts";
@@ -59,6 +60,32 @@ function hostEnv(): Record<string, string> {
 	return { ...env, PATH: pathWithoutTern(env.PATH ?? "") };
 }
 
+function spawnWithCurrentEnv(): () => void {
+	const { spawn } = Bun;
+	const spy = spyOn(Bun, "spawn").mockImplementation(((command: string[] | { cmd: string[] }, options: object = {}) =>
+		Array.isArray(command)
+			? spawn(command, { env: process.env, ...options })
+			: spawn({ env: process.env, ...command })) as typeof Bun.spawn);
+	return () => spy.mockRestore();
+}
+
+async function useUncachedShell(root: string, searched: string | undefined): Promise<() => void> {
+	const bash = Bun.which("bash");
+	if (bash === null) throw new Error("bash is not on PATH");
+	const own = path.join(root, "bash");
+	await symlink(bash, own);
+	const previous = { PATH: process.env.PATH, SHELL: process.env.SHELL };
+	const apply = (env: Readonly<Record<string, string | undefined>>): void => {
+		for (const [name, value] of Object.entries(env)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		__resetShellConfigCacheForTests();
+	};
+	apply({ PATH: searched, SHELL: own });
+	return () => apply(previous);
+}
+
 export async function openWorld(): Promise<ContainerWorld> {
 	const root = await realpath(await mkdtemp(path.join(tmpdir(), "rb-container-")));
 	const cwd = path.join(root, "worktree");
@@ -79,33 +106,23 @@ export async function openWorld(): Promise<ContainerWorld> {
 	);
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
-	const searched = process.env.PATH;
-	process.env.PATH = loopback.env?.PATH;
-	const deployed = new Map<string, Promise<PreparedEnv>>();
-	const deploy = async (worktree: string, mode: "ensure" | "redeploy"): Promise<PreparedEnv> => {
-		const [host, config] = await Promise.all([loadHost(), loadConfig(worktree)]);
+	const restoreShell = await useUncachedShell(root, loopback.env?.PATH);
+	const restoreSpawn = spawnWithCurrentEnv();
+	const prepared = new Map<string, Promise<PreparedEnv>>();
+	const prepare = async (worktree: string): Promise<PreparedEnv> => {
+		const config = await loadConfig(worktree);
 		if (config === undefined) throw new Error(`${worktree} is not a remote-build project`);
-		const id = envIdFor(worktree);
-		const env: PreparedEnv = {
-			id,
-			root: worktree,
-			remotePath: `${host.remoteRoot}/${id}`,
-			mutagenSession: "",
-			container: `rb-${id}`,
-			config,
-			host,
-		};
-		await ensureContainer(host, envContainerSpec(env, LOOPBACK_IMAGE), mode);
+		return prepareEnv(worktree, config);
+	};
+	const ensureEnv = (worktree: string): Promise<PreparedEnv> => {
+		const env = prepared.get(worktree) ?? prepare(worktree);
+		prepared.set(worktree, env);
 		return env;
 	};
 	return {
 		root,
 		cwd,
-		ensureEnv: (worktree) => {
-			const env = deployed.get(worktree) ?? deploy(worktree, "ensure");
-			deployed.set(worktree, env);
-			return env;
-		},
+		ensureEnv,
 		addWorktree: async (name) => {
 			const added = path.join(root, name);
 			const child = Bun.spawn(["git", "-C", path.join(root, "project"), "worktree", "add", "--quiet", "-b", name, added], {
@@ -127,11 +144,13 @@ export async function openWorld(): Promise<ContainerWorld> {
 			};
 		},
 		redeploy: async () => {
-			await deploy(cwd, "redeploy");
+			const env = await ensureEnv(cwd);
+			await ensureContainer(env.host, envContainerSpec(env, LOOPBACK_IMAGE), "redeploy");
 		},
 		dispose: async () => {
 			restoreDirs();
-			process.env.PATH = searched;
+			restoreSpawn();
+			restoreShell();
 			await loopback.cleanup?.();
 			await rm(root, { recursive: true, force: true });
 		},
@@ -170,7 +189,7 @@ export function textOf(result: AgentToolResult<unknown>): string {
 	return result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 }
 
-export function field(text: string, name: string): string | undefined {
+function field(text: string, name: string): string | undefined {
 	return new RegExp(`(?:^|\\s)${name}: (\\S+)`, "m").exec(text)?.[1];
 }
 

@@ -1,12 +1,13 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { UiE2eFixtureContext, UiE2eFixtureRun } from "../omomp-shared/ui-e2e.ts";
 
 /**
  * A remote-build host that never leaves the machine, for the UI E2E suite: the worktree is a local git worktree,
- * `ssh`, `mutagen`, `bao-exec` and `km` are scripts under the run directory, the remote root is a run directory and
- * Komodo Core is a loopback HTTP server in the suite process. `km exec` opens a local `sh`, so container sessions run.
+ * `ssh`, `docker`, `mutagen`, `bao-exec` and `km` are scripts under the run directory, the remote root is a run directory
+ * and Komodo Core is a loopback HTTP server in the suite process. `km exec` opens a local `sh`, so container sessions run;
+ * `docker exec` runs a local shell in the directory the deployed container mounts, which `mutagen sync flush` fills.
  */
 
 export const LOOPBACK_SSH = "ui-e2e-loopback";
@@ -47,7 +48,7 @@ function objectId(serial: number): string {
 	return `6750c0de${serial.toString(16).padStart(16, "0")}`;
 }
 
-function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Promise<void> } {
+function startKomodo(timing: LoopbackTiming, containers: string): { readonly url: string; stop(): Promise<void> } {
 	const deployments = new Map<string, Deployment>();
 	const updates = new Map<string, DeployUpdate>();
 	let serial = 1;
@@ -55,6 +56,15 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 	const find = (key: string): Deployment | undefined =>
 		deployments.get(key) ?? [...deployments.values()].find((deployment) => deployment.id === key);
 	const resource = (deployment: Deployment) => ({ _id: { $oid: deployment.id }, name: deployment.name, config: deployment.config });
+	const markDeployed = async (deployment: Deployment): Promise<void> => {
+		deployment.deployed = true;
+		const mounted = /^["']?([^"':]+)["']?:/.exec(z.string().parse(deployment.config.volumes))?.[1];
+		if (mounted === undefined) return;
+		const link = path.join(containers, deployment.name);
+		await mkdir(mounted, { recursive: true });
+		await rm(link, { force: true });
+		await symlink(mounted, link);
+	};
 	const absent = (key: string): Response => Response.json({ error: `Did not find any Deployment matching ${key}` }, { status: 500 });
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -106,14 +116,15 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 					};
 					updates.set(update.id, update);
 					if (timing.deployMs > 0) return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
-					deployment.deployed = update.success;
+					if (update.success) await markDeployed(deployment);
+					else deployment.deployed = false;
 					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetUpdate": {
 					const update = updates.get(UpdateIdParams.parse(params).id);
 					if (update === undefined) return Response.json({ error: "no such update" }, { status: 500 });
 					if (Date.now() < update.doneAt) return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
-					if (update.success) update.deployment.deployed = true;
+					if (update.success) await markDeployed(update.deployment);
 					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetDeploymentContainer": {
@@ -158,7 +169,8 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 	const bin = path.join(runDir, "loopback-bin");
 	const sessions = path.join(runDir, "loopback-mutagen");
 	const endpoints = path.join(runDir, "komodo-endpoints");
-	await Promise.all([path.join(project, ".omp"), bin, sessions, endpoints].map((dir) => mkdir(dir, { recursive: true })));
+	const containers = path.join(runDir, "loopback-containers");
+	await Promise.all([path.join(project, ".omp"), bin, sessions, endpoints, containers].map((dir) => mkdir(dir, { recursive: true })));
 
 	await writeFile(path.join(project, ".omp", "remote-build.json"), `${JSON.stringify({ image: LOOPBACK_IMAGE, shell: "sh" }, null, 2)}\n`);
 	await writeFile(path.join(project, "README.md"), "# loopback remote-build project\n");
@@ -174,13 +186,20 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 		"shift",
 		'exec /bin/sh -c "$*"',
 	]);
+	await script(path.join(bin, "docker"), [
+		'[ "$1 $2 $5" = "exec -i -s" ] || exit 2',
+		`cd -P ${shellWord(containers)}/"$3" 2>/dev/null || { echo "Error response from daemon: No such container: $3" >&2; exit 1; }`,
+		'exec "$4" -s',
+	]);
 	const mutagen = await script(path.join(bin, "mutagen"), [
 		`sessions=${shellWord(sessions)}`,
 		'[ "$1" = sync ] || exit 2',
 		'case "$2" in',
 		`list) id=\${3#--label-selector=rb-env=}; [ ! -f "$sessions/$id" ] || cat "$sessions/$id" ;;`,
-		`create) for arg; do case "$arg" in --label=rb-env=*) id=\${arg#--label=rb-env=} ;; esac; done; printf "sync_%s\\n" "$id" > "$sessions/$id" ;;`,
-		`flush) [ -f "$sessions/\${3#sync_}" ] || exit 1; sleep ${flushSeconds} ;;`,
+		`create) for arg; do case "$arg" in --label=rb-env=*) id=\${arg#--label=rb-env=} ;; esac; from=$to; to=$arg; done`,
+		`ln -s "$from" "$sessions/$id.from"; ln -s "\${to#*:}" "$sessions/$id.to"; printf "sync_%s\\n" "$id" > "$sessions/$id" ;;`,
+		`flush) id=\${3#sync_}; [ -f "$sessions/$id" ] || exit 1; sleep ${flushSeconds}; mkdir -p "$(readlink "$sessions/$id.to")"`,
+		'tar -C "$sessions/$id.from/" -cf - --exclude ./.git . | tar -C "$sessions/$id.to/" -xf - ;;',
 		"*) exit 2 ;;",
 		"esac",
 	]);
@@ -198,7 +217,7 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 		`PS1=${shellWord(LOOPBACK_PROMPT)} exec /bin/sh -i`,
 	]);
 
-	const komodo = startKomodo(timing);
+	const komodo = startKomodo(timing, containers);
 	await writeFile(
 		path.join(endpoints, `${ENDPOINT}.toml`),
 		[`host = "${komodo.url}"`, `bao_path = "${BAO_PATH}"`, 'key_field = "KOMODO_KEY"', 'secret_field = "KOMODO_SECRET"', ""].join("\n"),

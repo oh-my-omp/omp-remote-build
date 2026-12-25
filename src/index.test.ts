@@ -10,6 +10,7 @@ import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { startLoopbackHost } from "../tests/loopback-host.ts";
 import { CONFIG_PATH } from "./config.ts";
+import { containerNameFor, envIdFor } from "./environment.ts";
 import remoteBuild from "./index.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
 import { shQuote } from "./remote-files.ts";
@@ -251,16 +252,18 @@ test("per-turn tool reconciliation judges every directory from the filesystem wi
 test("a session in a remote-build checkout enables the container tools and the init or build tool its agent uses, elsewhere none", async () => {
 	const verdicts: [string, string[]][] = [];
 	for (const [label, cwd, agent] of [
-		["main checkout", main, "main"],
-		["worktree", worktree, "main"],
-		["nested repository", nested, "main"],
-		["symlinked checkout", linked, "main"],
-		["preparer agent", worktree, PREPARER_AGENT_NAME],
-		["plain directory", plain, "main"],
-		["dead gitfile", deadGitfile, "main"],
+		["main checkout", main, ["main", "main"]],
+		["worktree", worktree, ["main", "main"]],
+		["nested repository", nested, ["main", "main"]],
+		["symlinked checkout", linked, ["main", "main"]],
+		["plain subagent", worktree, ["task", "plain subagent"]],
+		["isolated subagent", worktree, ["task", "isolated subagent"]],
+		["preparer agent", worktree, [PREPARER_AGENT_NAME, "plain subagent"]],
+		["plain directory", plain, ["main", "main"]],
+		["dead gitfile", deadGitfile, ["main", "main"]],
 	] as const) {
 		const plugin = loadPlugin();
-		const harness = context(cwd, agent);
+		const harness = context(cwd, ...agent);
 		await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, harness);
 		expect(harness.notices).toEqual([]);
 		verdicts.push([label, ownActive(plugin)]);
@@ -271,7 +274,9 @@ test("a session in a remote-build checkout enables the container tools and the i
 		["worktree", OWN_TOOLS],
 		["nested repository", OWN_TOOLS],
 		["symlinked checkout", OWN_TOOLS],
-		["preparer agent", ["container_exec", "remote_env_build_image"]],
+		["plain subagent", ["remote_env_init"]],
+		["isolated subagent", ["remote_env_init"]],
+		["preparer agent", ["remote_env_build_image"]],
 		["plain directory", []],
 		["dead gitfile", []],
 	]);
@@ -389,10 +394,72 @@ test("leaving the project keeps the active set, announces the unavailable tools 
 	).toBeUndefined();
 	expect(plugin.writes).toHaveLength(1);
 
-	await fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, context(worktree, PREPARER_AGENT_NAME));
-	expect(plugin.writes).toEqual([
-		[...BUILTINS, ...OWN_TOOLS],
-		[...BUILTINS, "container_exec", "remote_env_build_image", "remote_env_init"],
-	]);
 	expect([outside, back].flatMap((harness) => harness.notices)).toEqual([]);
+});
+
+const prompted = (plugin: Plugin, harness: Harness): Promise<unknown> =>
+	fire(plugin, "before_agent_start", { type: "before_agent_start", prompt: "x" }, harness);
+
+test("a subagent in a worktree is told its container command and refused container_exec, every other agent is told nothing", async () => {
+	await withoutHostConfig(async (hostConfig) => {
+		writeFileSync(
+			hostConfig,
+			JSON.stringify({
+				ssh: "me@build host",
+				remoteRoot: "/srv/rb",
+				komodo: { endpoint: "e", server: "s" },
+				bin: { mutagen: "/usr/bin/true" },
+			}),
+		);
+		for (const [cwd, name, spawned] of [
+			[worktree, "main", "main"],
+			[plain, "task", "plain subagent"],
+			[main, "task", "plain subagent"],
+			[worktree, PREPARER_AGENT_NAME, "plain subagent"],
+		] as const) {
+			const plugin = loadPlugin();
+			const harness = context(cwd, name, spawned);
+			await fire(plugin, "session_start", { type: "session_start" }, harness);
+			expect(await prompted(plugin, harness)).toBeUndefined();
+		}
+
+		const plugin = loadPlugin();
+		const harness = context(worktree, "task", "plain subagent");
+		await fire(plugin, "session_start", { type: "session_start" }, harness);
+		const container = containerNameFor(envIdFor(realpathSync(worktree)));
+		const reminder = reminderOf(await prompted(plugin, harness));
+		expect(reminder).toStartWith('<system-reminder source="omp-remote-build/tools">');
+		expect(reminder).toContain(
+			`\`\`\`\nssh -o BatchMode=yes 'me@build host' docker exec -i ${container} bash -s <<'CONTAINER_COMMANDS'\n<commands>\nCONTAINER_COMMANDS\n\`\`\``,
+		);
+		expect(
+			await fire(plugin, "tool_call", { type: "tool_call", toolName: "container_exec", toolCallId: "t1", input: {} }, harness),
+		).toEqual({
+			block: true,
+			reason: "These remote-build tools are not for this agent: container_exec. Calls to them are refused.",
+		});
+		expect(harness.notices).toEqual([]);
+	});
+});
+
+test("a missing or invalid host config is named in a subagent's reminder and leaves its bash calls alone", async () => {
+	await withoutHostConfig(async (hostConfig) => {
+		for (const [text, detail] of [
+			[undefined, hostConfig],
+			[JSON.stringify({ ssh: "host" }), "komodo"],
+		] as const) {
+			if (text !== undefined) writeFileSync(hostConfig, text);
+			const plugin = loadPlugin();
+			const harness = context(worktree, "task", "plain subagent");
+			await fire(plugin, "session_switch", { type: "session_switch", reason: "new" }, harness);
+			const reminder = reminderOf(await prompted(plugin, harness));
+			expect(reminder).toContain("Project commands cannot run in this worktree's remote-build container: ");
+			expect(reminder).toContain(detail);
+			const command = `ssh host docker exec -i ${containerNameFor(envIdFor(realpathSync(worktree)))} sh -s`;
+			expect(
+				await fire(plugin, "tool_call", { type: "tool_call", toolName: "bash", toolCallId: "t1", input: { command } }, harness),
+			).toBeUndefined();
+			expect(harness.notices).toEqual([]);
+		}
+	});
 });

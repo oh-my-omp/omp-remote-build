@@ -5,28 +5,31 @@
 ### Breaking Changes
 
 - omp-actual-terminal must now be installed, in a release that has the terminal opener, and enabled. If it is not installed or is an older release, omp-remote-build does not load at all; if it is installed but not enabled, `container_exec` is refused with an error that names it. Update both plugins together
+- `container_exec` is available to the main agent only. Subagents, the preparer included, run container commands with omp's own `bash`
 - `container_exec` opens a terminal of omp-actual-terminal, operated with that plugin's tools: `terminal_steps`, `monitor`, `set_on_exit`, `list_sessions` and `kill_session`
 - Removed `container_write_stdin`. Use `terminal_steps` to type, press keys and wait in a container session, and `monitor` to be woken by its output
 - Removed the `cterm://` address. Use `read term://` to list container sessions together with local terminals, `read term://<job_id>` to read one, `write term://<job_id>` to send it a line, and `kill_session` or `write term://<job_id>/kill` to end it
 - `container_exec` results have the form of omp-actual-terminal's terminal results. `session_id` is replaced by `job_id`, a random string that is never reused, and results carry the session's `terminal_url`
-- A container session ends with the run of the agent that opened it: each time a subagent hands over a result, when it fails or is stopped, when it only answers a message, and when the main agent's conversation ends, is switched or is branched. An open session no longer outlives its subagent and is no longer passed to the parent agent
-- Only the agent that opened a container session can send it input or end it; every agent of the conversation can still read it
-- An agent can have 64 terminals open, container sessions and local terminals together; with 64 open, `container_exec` is refused instead of ending an older session
+- A container session ends when the main agent's conversation ends, is switched or is branched
+- Only the main agent can send a container session input or end it; every agent of the conversation can read it
+- The main agent can have 64 terminals open, container sessions and local terminals together; with 64 open, `container_exec` is refused instead of ending an older session
 
 ### Added
 
+- A subagent in a remote-build worktree is told once how to run commands in that worktree's container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code; commands longer than 300 s need its `timeout` parameter, at most 3600
 - `monitor` and the exit wake of `set_on_exit` work for container sessions
 - A container session's history and final screen are kept with the conversation and stay readable at its `term://` address after it closes and after the conversation is resumed; without a session file (`--no-session`) they are readable until omp quits
 
 ### Changed
 
 - `container_exec` is shown with the same card as local terminals
-- omp's task list shows every container session under the main agent, and an open session never delays the result of the subagent that opened it
+- The preparer installs, builds and tests in the container with `bash` instead of container sessions
+- A subagent's `remote_env_init` report says to run project commands with `bash`
 - A container session closes as soon as its `km` client exits; its final screen is in the result of the call that saw the exit and at its `term://` address
 
 ### Fixed
 
-- A `container_exec` call that is cancelled, or whose agent's run ends, while it is still preparing no longer opens a container session
+- A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 
 ## [0.4.0] - 2026-12-23
 

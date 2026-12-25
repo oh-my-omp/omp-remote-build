@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	alive,
@@ -248,20 +247,6 @@ describe("--recreate after a redeploy", () => {
 		expect(await waitFor(() => clientPids().length === 0, 2_000)).toBe(true);
 		expect(await main.exec()).toMatchObject(RECREATING);
 		expect(await main.exec()).not.toMatchObject(RECREATING);
-	});
-
-	test("is left to the next call when the agent's result is accepted while the call prepares", async () => {
-		const worker = await plugin({ agent: subagent("0-Preparing") });
-		await worker.exec();
-		await world.redeploy();
-		const held = world.holdPreparation();
-		const outcome = outcomeOf(worker.exec());
-		await held.reached;
-		AgentRegistry.global().markResultAccepted("0-Preparing");
-		held.release();
-		expect(await outcome).toContain("no terminal opened");
-		expect(await waitFor(() => clientPids().length === 0, 2_000)).toBe(true);
-		expect(await (await plugin()).exec()).toMatchObject(RECREATING);
 	});
 
 	test("is left to the next call when the call is cancelled while it prepares", async () => {

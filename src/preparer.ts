@@ -2,13 +2,12 @@ import { fileURLToPath } from "node:url";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { tr } from "../omomp-shared/i18n.ts";
+import { CONTAINER_COMMAND_RULES, containerCommand } from "./container-command.ts";
 import { BASE_IMAGE } from "./project.ts";
 import { field, lineValue, type Report } from "./report.ts";
 import type { PreparedEnv } from "./types.ts";
 
 export const PREPARER_AGENT_NAME = "remote-env-preparer";
-
-const TERMINAL_TOOLS = ["terminal_steps", "monitor", "set_on_exit", "list_sessions", "kill_session"] as const;
 
 const reportSchema = z.object({
 	result: z.enum(["success", "partial", "failed"]).describe("success, partial or failed"),
@@ -38,7 +37,10 @@ export function preparerReportFields(report: PreparerReport): Report {
 	];
 }
 
-const PREPARER_PROMPT = `You prepare a reusable build/test environment image for one software project. The project's files are on the local disk; inspect them with read, grep and glob and never modify them. They are mirrored one-way into a remote Docker container and mounted at its working directory. Run commands in that container: container_exec opens a shell in it as a terminal and returns its job_id; terminal_steps types commands, presses keys and waits in that terminal; monitor wakes you when a long command prints what you wait for; set_on_exit wakes you when the terminal ends; list_sessions lists your open terminals; kill_session ends one; read term://<job_id> shows its full history.
+const PREPARER_PROMPT = `You prepare a reusable build/test environment image for one software project. The project's files are on the local disk; inspect them with read, grep and glob and never create, change or delete a local file by any means. They are mirrored one-way into a remote Docker container and mounted at its working directory.
+
+Your task gives the command that runs lines in that container. Use bash only for that command, in exactly that form:
+${CONTAINER_COMMAND_RULES}
 
 Goal: a project-level image that holds every dependency needed to build, test and run the project, and none of its code; the code always comes from the mount. When your final report has result: success, the plugin publishes your last successful Dockerfile and bootstrap command into the project (.omp/remote-build.Dockerfile and the dockerfile and bootstrap fields of .omp/remote-build.json) and your report to .omp/remote-build.preparer.md. Every worktree and build host with these files reuses or rebuilds the image from them without preparing again. Do not write these files yourself.
 
@@ -53,9 +55,9 @@ Image rules
 
 Workflow
 1. Read the project: README and contributing docs, manifests and lockfiles, toolchain pins (rust-toolchain, .nvmrc, .python-version, go.mod, .tool-versions), CI workflows, Makefile or justfile. Determine the build, test and run commands.
-2. The container currently runs rb-base-archlinux:latest. Try installs and commands there with container_exec; nothing there persists.
-3. Call remote_env_build_image with the complete Dockerfile and either the bootstrap command or \`no_bootstrap: true\`. It builds a candidate image, recreates the container from it (ending open container sessions), runs the bootstrap command and returns the output. Other agents use remote_env_init. On failure, fix and call it again.
-4. After a successful call, open a new container_exec session (earlier sessions ended when the container was recreated). Run the project's build, then its tests or main run command, and read every exit code with \`echo $?\`. If something is missing, change the Dockerfile or bootstrap and call remote_env_build_image again.
+2. The container currently runs rb-base-archlinux:latest. Try installs and commands there; nothing there persists once the container is recreated.
+3. Call remote_env_build_image with the complete Dockerfile and either the bootstrap command or \`no_bootstrap: true\`. It builds a candidate image, recreates the container from it under the same name (ending every command that still runs in it), runs the bootstrap command and returns the output. On failure, fix and call it again.
+4. After a successful call, run the project's build in the new container, then its tests or main run command, one bash call each, and read the exit code bash returns. If something is missing, change the Dockerfile or bootstrap and call remote_env_build_image again.
 5. You are done only when, in the container created by your last successful remote_env_build_image call, the build and the tests (or the main run command when there are no tests) exit 0; only then report result: success. Any other result publishes nothing. If a command cannot pass for a reason outside the environment (secrets, external services, tests failing in the code itself), stop and report result: partial or failed with the exact reason and its output.
 
 Final answer
@@ -75,11 +77,22 @@ export async function runPreparer(
 	signal: AbortSignal | undefined,
 ): Promise<PreparerReport> {
 	const envNames = Object.keys(env.config.env);
+	const command = containerCommand({
+		ssh: env.host.ssh,
+		container: env.container,
+		shell: env.config.shell,
+		workdir: env.config.workdir,
+	});
 	const task = [
 		`Prepare the environment image for the project in worktree ${env.root}.`,
 		`- Container: ${env.container} on the remote build host; working directory ${env.config.workdir}; shell ${env.config.shell}; it currently runs ${BASE_IMAGE}.`,
 		`- Container environment variables from the project config: ${envNames.length > 0 ? envNames.join(", ") : "none"}.`,
 		`- Extra volumes: ${env.config.volumes.length > 0 ? env.config.volumes.join(", ") : "none"}.`,
+		"- Command that runs lines in the container; pass bash a `timeout` of up to 3600 (seconds) for anything that can take longer than 300 s:",
+		"",
+		"```",
+		command,
+		"```",
 	].join("\n");
 	const result = await pi.pi.runSubprocess({
 		cwd: env.root,
@@ -87,7 +100,7 @@ export async function runPreparer(
 			name: PREPARER_AGENT_NAME,
 			description: tr("Prepares a reusable project environment image for remote-build", "为 remote-build 准备可复用的项目环境镜像"),
 			systemPrompt: PREPARER_PROMPT,
-			tools: ["read", "grep", "glob", "web_search", ...TERMINAL_TOOLS],
+			tools: ["read", "grep", "glob", "web_search", "bash"],
 			source: "bundled",
 		},
 		task,
@@ -105,10 +118,7 @@ export async function runPreparer(
 		outputSchema: PREPARER_OUTPUT_SCHEMA,
 		outputSchemaMode: "strict",
 		outputSchemaSource: "caller",
-		preloadedExtensionPaths: [
-			fileURLToPath(import.meta.resolve("omp-actual-terminal/src/index.ts")),
-			fileURLToPath(new URL("./index.ts", import.meta.url)),
-		],
+		preloadedExtensionPaths: [fileURLToPath(new URL("./index.ts", import.meta.url))],
 		signal,
 	});
 	if (result.exitCode !== 0 || result.error || result.aborted) {
