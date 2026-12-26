@@ -22,7 +22,7 @@ export type Diagnostic =
 	| { readonly kind: "bao-exec-exit"; readonly baoPath: string; readonly field: string; readonly code: number }
 	| { readonly kind: "bao-exec-value"; readonly baoPath: string; readonly field: string }
 	| { readonly kind: "komodo-shape"; readonly field: string; readonly expected: "object" | "string" | "boolean" | "number" | "array" }
-	| { readonly kind: "komodo-variant"; readonly variant: "image" | "update" }
+	| { readonly kind: "komodo-variant"; readonly variant: "update" }
 	| { readonly kind: "komodo-network"; readonly operation: string; readonly host: string }
 	| { readonly kind: "komodo-http"; readonly operation: string; readonly status: number }
 	| { readonly kind: "komodo-json"; readonly operation: string }
@@ -38,7 +38,8 @@ export type Diagnostic =
 	| { readonly kind: "ignore-response"; readonly reason: "unterminated" | "verbose" }
 	| { readonly kind: "ignore-read"; readonly path: string }
 	| { readonly kind: "ignore-pattern"; readonly path: string; readonly reason: "escape" | "class" | "unclosed" }
-	| { readonly kind: "mutagen-duplicate"; readonly label: string; readonly ids: readonly string[] }
+	| { readonly kind: "image-missing"; readonly image: string | null }
+	| { readonly kind: "bootstrap-failed"; readonly code: number; readonly output: string }
 	| { readonly kind: "mutagen-missing"; readonly id: string }
 	| { readonly kind: "move-timeout" };
 
@@ -135,9 +136,7 @@ export function renderDiagnostic(diagnostic: Diagnostic, lang: Language): string
 			}
 		}
 		case "komodo-variant":
-			return diagnostic.variant === "image"
-				? text("Invalid Komodo response: unknown Deployment image variant", "Komodo 响应无效：未知的 Deployment 镜像变体")
-				: text("Invalid Komodo response: unknown Update status", "Komodo 响应无效：未知的 Update 状态");
+			return text("Invalid Komodo response: unknown Update status", "Komodo 响应无效：未知的 Update 状态");
 		case "komodo-network":
 			return text(
 				`Komodo ${diagnostic.operation} could not reach Komodo Core ${diagnostic.host} (network failure or 30s request timeout)`,
@@ -246,10 +245,20 @@ export function renderDiagnostic(diagnostic: Diagnostic, lang: Language): string
 				}
 			}
 		}
-		case "mutagen-duplicate":
+		case "image-missing":
+			return diagnostic.image === null
+				? text(
+						"this project has no Dockerfile or image yet; remote_env_init prepares one",
+						"此项目还没有 Dockerfile 或镜像；remote_env_init 会准备它",
+					)
+				: text(
+						`image ${diagnostic.image} is not on the build host yet; remote_env_init builds it`,
+						`构建主机上还没有镜像 ${diagnostic.image}；remote_env_init 会构建它`,
+					);
+		case "bootstrap-failed":
 			return text(
-				`multiple Mutagen sessions labelled ${diagnostic.label}: ${diagnostic.ids.join(", ")}`,
-				`多个 Mutagen 会话带有标签 ${diagnostic.label}：${diagnostic.ids.join(", ")}`,
+				`the bootstrap command exited ${diagnostic.code}: ${diagnostic.output}`,
+				`bootstrap 命令以退出码 ${diagnostic.code} 结束：${diagnostic.output}`,
 			);
 		case "mutagen-missing":
 			return text(`Mutagen session rb-${diagnostic.id} not found after creation`, `创建后找不到 Mutagen 会话 rb-${diagnostic.id}`);

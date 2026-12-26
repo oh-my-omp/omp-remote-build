@@ -3,12 +3,13 @@ import type { AgentToolResult, ExtensionContext, ToolDefinition } from "@oh-my-p
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { resolveChildren, setNativeRenderingForTest, type UiKind, type UiNode, type UiProps } from "@oh-my-pi/pi-tui";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
+import { createAgentEnvironments } from "./agent-environments.ts";
 import { registerContainerTools } from "./container-tools.ts";
+import { mainCheckout } from "./environment.ts";
 import { registerInitTools } from "./init.ts";
-import { flush } from "./mutagen.ts";
 import { field, formatReport, lineValue, tailValue } from "./report.ts";
 import { createRemoteBuildStatus } from "./status.ts";
-import type { EnvId, PreparedEnv } from "./types.ts";
+import type { AgentName, EnvId, PreparedEnv } from "./types.ts";
 
 type RenderCall = NonNullable<ToolDefinition["renderCall"]>;
 type RenderResult = NonNullable<ToolDefinition["renderResult"]>;
@@ -25,8 +26,8 @@ const env: PreparedEnv = {
 	id: "e1" as EnvId,
 	root: "/tmp/rb-render-worktree",
 	remotePath: "/srv/rb/e1",
-	mutagenSession: "sess",
-	container: "rb-e1",
+	agent: "main-0" as AgentName,
+	container: "rb-e1-main-0",
 	config: {
 		imageSource: { kind: "detect" },
 		bootstrap: null,
@@ -55,7 +56,8 @@ function collectTools(): Map<string, RegisteredTool> {
 		on() {},
 	});
 	registerContainerTools(pi, async () => env);
-	registerInitTools(pi, async () => env, createRemoteBuildStatus());
+	const own = createAgentEnvironments({ name: env.agent, image: "project", ownWorktree: undefined });
+	registerInitTools(pi, { of: () => own, synced: async () => env }, createRemoteBuildStatus());
 	return tools;
 }
 
@@ -196,7 +198,7 @@ test("labels follow the language at render time", () => {
 
 test("a failed remote_env_init returns its failed report as an error result with the same text, and the card shows it", async () => {
 	const init = tool("remote_env_init");
-	const reason = await flush(env.host, env.mutagenSession).then(
+	const reason = await mainCheckout(env.root).then(
 		() => "",
 		(error: Error) => error.message,
 	);
@@ -214,9 +216,7 @@ test("a failed remote_env_init returns its failed report as an error result with
 
 	const aborted = new AbortController();
 	aborted.abort();
-	await expect(init.execute("tc-2", {}, aborted.signal, undefined, fakeContext())).rejects.toThrow(
-		`status: failed\nworktree: ${env.root}\nerror: ${reason}`,
-	);
+	await expect(init.execute("tc-2", {}, aborted.signal, undefined, fakeContext())).rejects.toThrow("aborted");
 });
 
 test("a refused container_exec call shows its message on a failed card", () => {

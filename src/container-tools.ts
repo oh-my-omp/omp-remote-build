@@ -1,10 +1,9 @@
 import { z } from "@oh-my-pi/omptype/zod";
-import type { ExtensionAPI, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { terminalOpener } from "omp-actual-terminal/src/terminal-opener.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { omompTool, verbatim } from "../omomp-shared/tool-entry.ts";
 import { containerTarget, containerTerminal } from "./container-command.ts";
-import { containerRunning } from "./komodo.ts";
 import { execHooks, toolLabel } from "./render.ts";
 import { toolDescription, toolDocTopics } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
@@ -20,7 +19,7 @@ const execSchema = z.object({
 		.describe("Attachment window in milliseconds, not a command timeout; 250–30000, default 10000."),
 });
 
-export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>): void {
+export function registerContainerTools(pi: ExtensionAPI, runningEnv: (ctx: ExtensionContext) => Promise<PreparedEnv>): void {
 	const execTool = {
 		name: "container_exec",
 		loadMode: "essential" as const,
@@ -38,10 +37,7 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 					"container_exec needs the omp-actual-terminal plugin, which is not loaded for this agent. Install or enable omp-actual-terminal, then restart omp.",
 				);
 			}
-			const env = await ensureEnv(ctx.cwd);
-			if (!(await containerRunning(env.host, env.container))) {
-				throw new Error(`Container ${env.container} is not running. Call remote_env_init to prepare this worktree's environment.`);
-			}
+			const env = await runningEnv(ctx);
 			const target = containerTarget(env);
 			const terminal = await opener.open(
 				{

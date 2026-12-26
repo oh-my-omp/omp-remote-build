@@ -2,21 +2,12 @@ import { z } from "@oh-my-pi/omptype/zod";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { tr } from "../omomp-shared/i18n.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
-import { CONFIG_PATH, GENERATED_DOCKERFILE, loadConfig, PREPARER_REPORT, publishPreparedImage, readPreparerReport } from "./config.ts";
-import { envContainerSpec, mainCheckout, projectIdFor } from "./environment.ts";
-import { ensureContainer, imageExists, runOnce } from "./komodo.ts";
-import { flush } from "./mutagen.ts";
+import type { AgentEnvironments } from "./agent-environments.ts";
+import { CONFIG_PATH, GENERATED_DOCKERFILE, PREPARER_REPORT, publishPreparedImage, readPreparerReport } from "./config.ts";
+import { mainCheckout, prepareDir, projectIdFor, runBootstrap } from "./environment.ts";
+import { imageExists } from "./komodo.ts";
 import { PREPARER_AGENT_NAME, preparerReportFields, runPreparer } from "./preparer.ts";
-import {
-	BASE_IMAGE,
-	buildProjectImage,
-	ensureBaseImage,
-	prepareDir,
-	projectImage,
-	resolveDockerfile,
-	sha256,
-	stageBases,
-} from "./project.ts";
+import { BASE_IMAGE, buildProjectImage, ensureBaseImage, projectImage, resolveDockerfile, sha256, stageBases } from "./project.ts";
 import { readRemoteFile, removeRemoteDir, writeRemoteFile } from "./remote-files.ts";
 import { reportHooks, toolLabel } from "./render.ts";
 import {
@@ -33,9 +24,12 @@ import {
 } from "./report.ts";
 import type { RemoteBuildStatus } from "./status.ts";
 import { toolDescription, toolDocTopics } from "./tool-docs.ts";
-import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv, RemoteBuildConfig } from "./types.ts";
+import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv } from "./types.ts";
 
-const BOOTSTRAP_TIMEOUT_MS = 30 * 60_000;
+export interface InitEnvironments {
+	of(ctx: ExtensionContext): AgentEnvironments;
+	synced(ctx: ExtensionContext, signal: AbortSignal): Promise<PreparedEnv>;
+}
 
 const initSchema = z.object({
 	rebuild: z
@@ -144,26 +138,14 @@ async function reported(run: () => Promise<Report>, signal: AbortSignal | undefi
 }
 
 async function deployAndBootstrap(
+	environments: AgentEnvironments,
 	env: PreparedEnv,
 	image: string,
 	bootstrap: string | null,
-	signal: AbortSignal | undefined,
+	signal: AbortSignal,
 ): Promise<OnceResult | null> {
-	const spec = envContainerSpec(env, image);
-	await ensureContainer(env.host, spec, "redeploy");
-	if (bootstrap === null) return null;
-	return runOnce(
-		env.host,
-		{ ...spec, name: `rb-boot-${env.id}` },
-		{ entrypoint: null, argv: [env.config.shell, "-c", bootstrap] },
-		{ timeoutMs: BOOTSTRAP_TIMEOUT_MS, signal },
-	);
-}
-
-async function liveEnv(env: PreparedEnv): Promise<PreparedEnv> {
-	const config: RemoteBuildConfig | undefined = await loadConfig(env.root);
-	if (config === undefined) throw new Error(`${CONFIG_PATH} disappeared from ${env.root}`);
-	return { ...env, config: { ...env.config, imageSource: config.imageSource, bootstrap: config.bootstrap } };
+	await environments.replace(env, image, signal);
+	return bootstrap === null ? null : runBootstrap(env, image, bootstrap, signal);
 }
 
 async function prepare(
@@ -171,14 +153,14 @@ async function prepare(
 	ctx: ExtensionContext,
 	env: PreparedEnv,
 	report: InitFields,
-	signal: AbortSignal | undefined,
+	signal: AbortSignal,
 ): Promise<DockerfileRef> {
 	const dir = prepareDir(env.host, env.id);
 	await removeRemoteDir(env.host, dir);
-	const base = await ensureBaseImage(env.host, env.id, signal);
+	const base = await ensureBaseImage(env, signal);
 	report.base_image = lineValue(`${BASE_IMAGE} (${base === "present" ? "present" : "built now"})`);
-	await ensureContainer(env.host, envContainerSpec(env, BASE_IMAGE), "redeploy");
 	const run = await runPreparer(pi, ctx, env, signal);
+	signal.throwIfAborted();
 	const answer = formatReport(preparerReportFields(run));
 	report.preparer_report = { kind: "verbatim", text: answer };
 	if (run.result !== "success") {
@@ -203,26 +185,26 @@ async function prepare(
 async function initEnvironment(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
-	prepared: PreparedEnv,
+	environments: InitEnvironments,
 	mode: InitMode,
-	signal: AbortSignal | undefined,
+	signal: AbortSignal,
 	status: RemoteBuildStatus,
 ): Promise<Report> {
-	const { host } = prepared;
-	const report: InitFields = { worktree: lineValue(prepared.root) };
+	const report: InitFields = {};
 	const phaseText = (name: string, nameZh: string) => tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`);
 	const initializing = status.begin(ctx.ui, phaseText("sync", "同步"));
 	const phase = (name: string, nameZh: string) => initializing.update(phaseText(name, nameZh));
 	try {
-		await flush(host, prepared.mutagenSession);
-		const mainRoot = await mainCheckout(prepared.root);
+		let env = await environments.synced(ctx, signal);
+		const { host, root } = env;
+		report.worktree = lineValue(root);
+		const mainRoot = await mainCheckout(root);
 		const pid = projectIdFor(mainRoot);
 		report.project = lineValue(`${pid} (main checkout ${mainRoot})`);
 		report.container = lineValue(
-			`${prepared.container} on server ${host.komodo.server}; workdir ${prepared.config.workdir}; shell ${prepared.config.shell}`,
+			`${env.container} on server ${host.komodo.server}; workdir ${env.config.workdir}; shell ${env.config.shell}`,
 		);
 
-		let env = await liveEnv(prepared);
 		const plan = planImage(env.config.imageSource, mode, await resolveDockerfile(env.root, env.config.imageSource));
 		let image: string;
 		switch (plan.kind) {
@@ -238,8 +220,7 @@ async function initEnvironment(
 					phase("preparer", "准备器");
 					report.image_source = lineValue("prepared by subagent");
 					dockerfile = await prepare(pi, ctx, env, report, signal);
-					env = await liveEnv(prepared);
-					await flush(host, env.mutagenSession);
+					env = await environments.synced(ctx, signal);
 				} else {
 					dockerfile = plan.dockerfile;
 				}
@@ -251,8 +232,7 @@ async function initEnvironment(
 					report.image_source ??= lineValue(`built from worktree Dockerfile ${dockerfile.path}`);
 					phase("build", "构建");
 					const build = await buildProjectImage(
-						host,
-						env.id,
+						env,
 						image,
 						{ contextPath: env.remotePath, dockerfile: dockerfile.path, text: dockerfile.text },
 						signal,
@@ -278,7 +258,7 @@ async function initEnvironment(
 		const bootstrap = env.config.bootstrap;
 		report.bootstrap = lineValue(bootstrap ?? "none");
 		phase(bootstrap === null ? "deploy" : "deploy and bootstrap", bootstrap === null ? "部署" : "部署并运行 bootstrap");
-		const boot = await deployAndBootstrap(env, image, bootstrap, signal);
+		const boot = await deployAndBootstrap(environments.of(ctx), env, image, bootstrap, signal);
 		if (boot !== null) {
 			report.bootstrap_exit_code = lineValue(String(boot.exitCode));
 			report.bootstrap_output_tail = tailValue(boot.output);
@@ -286,13 +266,18 @@ async function initEnvironment(
 		}
 		const commands =
 			ctx.agent.kind === "main"
-				? { run: `with container_exec in ${env.container}`, ends: "open container sessions" }
+				? {
+						run: `with container_exec in ${env.container}`,
+						ends: "open container sessions",
+						life: "when this conversation ends or you switch to another one",
+					}
 				: {
 						run: `in ${env.container} with bash, in the form the omp-remote-build/tools reminder gives`,
 						ends: "the commands running in it",
+						life: "when you hand in your result",
 					};
 		report.usage = lineValue(
-			`run project commands ${commands.run}; local edits sync one-way into ${env.config.workdir} after each tool call; files created in the container are not copied back; after dependency changes edit the Dockerfile (the image is cached per Dockerfile content) or call remote_env_init with rebuild "image" or "prepare"; every call recreates the container and ends ${commands.ends}`,
+			`run project commands ${commands.run}; local edits sync one-way into ${env.config.workdir} after each tool call; files created in the container are not copied back; after dependency changes edit the Dockerfile (the image is cached per Dockerfile content) or call remote_env_init with rebuild "image" or "prepare"; every call recreates the container and ends ${commands.ends}; the container is yours alone and is deleted ${commands.life}`,
 		);
 		return initReport("ready", report);
 	} catch (error) {
@@ -302,7 +287,7 @@ async function initEnvironment(
 	}
 }
 
-export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => Promise<PreparedEnv>, status: RemoteBuildStatus): void {
+export function registerInitTools(pi: ExtensionAPI, environments: InitEnvironments, status: RemoteBuildStatus): void {
 	const initTool = {
 		name: "remote_env_init",
 		loadMode: "essential" as const,
@@ -318,8 +303,9 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 				throw new Error("remote_env_init is not available to the preparer; use remote_env_build_image");
 			}
 			const mode: InitMode = params.rebuild === "image" ? "rebuild-image" : params.rebuild === "prepare" ? "reprepare" : "reuse";
-			const env = await ensureEnv(ctx.cwd);
-			return reported(() => initEnvironment(pi, ctx, env, mode, signal, status), signal);
+			return environments
+				.of(ctx)
+				.during(signal, (running) => reported(() => initEnvironment(pi, ctx, environments, mode, running, status), running));
 		},
 	} satisfies ToolDefinition<typeof initSchema, ReportDetails> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(initTool));
@@ -339,54 +325,56 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 				throw new Error("remote_env_build_image is only available to the remote-env-preparer agent; call remote_env_init");
 			}
 			const bootstrap = resolveBuildBootstrap(params);
-			const env = await liveEnv(await ensureEnv(ctx.cwd));
-			const source = env.config.imageSource;
-			if (source.kind === "configured" || (source.kind === "dockerfile" && source.path !== GENERATED_DOCKERFILE)) {
-				throw new Error(`${CONFIG_PATH} names an image or a hand-written Dockerfile; there is nothing to prepare`);
-			}
-			const dockerfile = params.dockerfile.endsWith("\n") ? params.dockerfile : `${params.dockerfile}\n`;
-			if (stageBases(dockerfile).at(-1) !== BASE_IMAGE) throw new Error(`final stage must be FROM ${BASE_IMAGE}`);
-			if (/^\s*(?:COPY|ADD)\s/im.test(dockerfile)) throw new Error("the build context is empty: COPY and ADD are not allowed");
-			const pid = projectIdFor(await mainCheckout(env.root));
-			const image = projectImage(pid, sha256(dockerfile));
-			const dir = prepareDir(env.host, env.id);
-			return reported(async () => {
-				await writeRemoteFile(env.host, `${dir}/build/Dockerfile`, dockerfile);
-				const build = await buildProjectImage(
-					env.host,
-					env.id,
-					image,
-					{ contextPath: `${dir}/build`, dockerfile: "Dockerfile", text: dockerfile },
-					signal,
-				);
-				const report: ReportField[] = [
-					field("image", lineValue(`${image} ${build.result.exitCode === 0 ? "built" : `build failed (exit ${build.result.exitCode})`}`)),
-					field("build_output_tail", tailValue(build.result.output)),
-				];
-				if (build.result.exitCode !== 0) throw new ReportFailure(report);
-				const boot = await deployAndBootstrap(env, image, bootstrap, signal);
-				report.push(field("container", lineValue(`${env.container} recreated from ${image}; what ran in the old one has ended`)));
-				if (boot === null) {
-					report.push(field("bootstrap", lineValue("none")));
-				} else {
-					report.push(
-						field("bootstrap", lineValue(`${bootstrap} exit ${boot.exitCode}`)),
-						field("bootstrap_output_tail", tailValue(boot.output)),
-					);
-					if (boot.exitCode !== 0) throw new ReportFailure(report);
+			const tryCandidate = async (running: AbortSignal): Promise<AgentToolResult<ReportDetails>> => {
+				const env = await environments.synced(ctx, running);
+				const source = env.config.imageSource;
+				if (source.kind === "configured" || (source.kind === "dockerfile" && source.path !== GENERATED_DOCKERFILE)) {
+					throw new Error(`${CONFIG_PATH} names an image or a hand-written Dockerfile; there is nothing to prepare`);
 				}
-				await writeRemoteFile(env.host, `${dir}/Dockerfile`, dockerfile);
-				await writeRemoteFile(env.host, `${dir}/bootstrap`, bootstrap ?? "");
-				report.push(
-					field(
-						"candidate",
-						lineValue(
-							`this Dockerfile and bootstrap are published to ${GENERATED_DOCKERFILE} and ${CONFIG_PATH} when your final report has result: success`,
+				const dockerfile = params.dockerfile.endsWith("\n") ? params.dockerfile : `${params.dockerfile}\n`;
+				if (stageBases(dockerfile).at(-1) !== BASE_IMAGE) throw new Error(`final stage must be FROM ${BASE_IMAGE}`);
+				if (/^\s*(?:COPY|ADD)\s/im.test(dockerfile)) throw new Error("the build context is empty: COPY and ADD are not allowed");
+				const pid = projectIdFor(await mainCheckout(env.root));
+				const image = projectImage(pid, sha256(dockerfile));
+				const dir = prepareDir(env.host, env.id);
+				return reported(async () => {
+					await writeRemoteFile(env.host, `${dir}/build/Dockerfile`, dockerfile);
+					const build = await buildProjectImage(
+						env,
+						image,
+						{ contextPath: `${dir}/build`, dockerfile: "Dockerfile", text: dockerfile },
+						running,
+					);
+					const report: ReportField[] = [
+						field("image", lineValue(`${image} ${build.result.exitCode === 0 ? "built" : `build failed (exit ${build.result.exitCode})`}`)),
+						field("build_output_tail", tailValue(build.result.output)),
+					];
+					if (build.result.exitCode !== 0) throw new ReportFailure(report);
+					const boot = await deployAndBootstrap(environments.of(ctx), env, image, bootstrap, running);
+					report.push(field("container", lineValue(`${env.container} recreated from ${image}; what ran in the old one has ended`)));
+					if (boot === null) {
+						report.push(field("bootstrap", lineValue("none")));
+					} else {
+						report.push(
+							field("bootstrap", lineValue(`${bootstrap} exit ${boot.exitCode}`)),
+							field("bootstrap_output_tail", tailValue(boot.output)),
+						);
+						if (boot.exitCode !== 0) throw new ReportFailure(report);
+					}
+					await writeRemoteFile(env.host, `${dir}/Dockerfile`, dockerfile);
+					await writeRemoteFile(env.host, `${dir}/bootstrap`, bootstrap ?? "");
+					report.push(
+						field(
+							"candidate",
+							lineValue(
+								`this Dockerfile and bootstrap are published to ${GENERATED_DOCKERFILE} and ${CONFIG_PATH} when your final report has result: success`,
+							),
 						),
-					),
-				);
-				return report;
-			}, signal);
+					);
+					return report;
+				}, running);
+			};
+			return environments.of(ctx).during(signal, tryCandidate);
 		},
 	} satisfies ToolDefinition<typeof buildSchema, ReportDetails> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(buildTool));

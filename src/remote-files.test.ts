@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { flush } from "./mutagen.ts";
 import { shQuote } from "./remote-files.ts";
 import { run } from "./run.ts";
-import type { HostConfig } from "./types.ts";
+import type { EnvId, HostConfig } from "./types.ts";
 
 type DescriptorRecord = {
 	readonly label: string;
@@ -82,8 +82,8 @@ const TRACE_BOUNDARIES = {
 		kind: "stand-in",
 		stand: mutagen,
 		drift: [
-			"the mutagen daemon behind `mutagen sync flush`: whether flush still waits for a full synchronization cycle, how it fails for a paused, halted or unknown session, and its exit codes; the script writes 256 KiB of zeros and exits 0",
-			"the CLI surface: whether `sync flush <session>` keeps that argv; the descriptor oracle proves only where the plugin points mutagen's stdout",
+			"the mutagen daemon behind `mutagen sync flush`: whether flush still waits for a full synchronization cycle, how it fails for a paused or halted session, and that it succeeds when no session has the label, and its exit codes; the script writes 256 KiB of zeros and exits 0",
+			"the CLI surface: whether `sync flush --label-selector` keeps that argv; the descriptor oracle proves only where the plugin points mutagen's stdout",
 		],
 		backstop:
 			"no automated suite runs mutagen; a real omp session that runs remote_env_init on a project synced to the build host (omp-maintenance e2e) before a release",
@@ -241,7 +241,7 @@ test("the byte oracle names the first altered byte and a short write when ssh co
 });
 
 test("mutagen flush sends its stdout to a device the plugin never drains, while captured output is streamed", async () => {
-	await flush(TRACE_BOUNDARIES.host.stand, "sync_stub");
+	await flush(TRACE_BOUNDARIES.host.stand, "env-stub" as EnvId);
 	expect(mutagenStdoutViolations(descriptors(), "device")).toEqual([]);
 
 	rmSync(descriptorLog);
@@ -250,7 +250,7 @@ test("mutagen flush sends its stdout to a device the plugin never drains, while 
 });
 
 test("the mutagen stdout oracle rejects a drained flush, an undrained capture and a mutagen that never started", async () => {
-	await flush(TRACE_BOUNDARIES.host.stand, "sync_stub");
+	await flush(TRACE_BOUNDARIES.host.stand, "env-stub" as EnvId);
 	const flushed = descriptors();
 	rmSync(descriptorLog);
 	await run([TRACE_BOUNDARIES.mutagen.stand, "sync", "flush", "sync_stub"]);

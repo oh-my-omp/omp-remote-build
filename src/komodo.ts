@@ -1,9 +1,10 @@
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { RemoteBuildError } from "./diagnostics.ts";
 import { runResult } from "./run.ts";
-import type { ContainerSpec, HostConfig, ImageBuildSpec, OnceResult } from "./types.ts";
+import type { ContainerSpec, HostConfig, OnceResult } from "./types.ts";
 
-interface Endpoint {
+export interface Endpoint {
 	readonly host: string;
 	readonly key: string;
 	readonly secret: string;
@@ -17,24 +18,13 @@ interface ManagedConfig {
 	readonly volumes: string;
 	readonly environment: string;
 	readonly extra_args: readonly string[];
-	readonly restart: "unless-stopped" | "no";
+	readonly restart: "no";
 	readonly skip_secret_interp: true;
 }
 
 interface Deployment {
 	readonly id: string;
 	readonly name: string;
-	readonly config: {
-		readonly server: string;
-		readonly swarm: string;
-		readonly image: string | null;
-		readonly command: string;
-		readonly volumes: string;
-		readonly environment: string;
-		readonly extraArgs: readonly string[];
-		readonly restart: string;
-		readonly skipSecretInterp: boolean;
-	};
 }
 
 type Request =
@@ -45,7 +35,6 @@ type Request =
 			readonly type: "ListFullDeployments";
 			readonly params: { readonly query: { readonly names: readonly string[] } };
 	  }
-	| { readonly endpoint: "read"; readonly type: "GetDeploymentContainer"; readonly params: { readonly deployment: string } }
 	| { readonly endpoint: "read"; readonly type: "GetUpdate"; readonly params: { readonly id: string } }
 	| { readonly endpoint: "read"; readonly type: "InspectDockerImage"; readonly params: { readonly server: string; readonly image: string } }
 	| {
@@ -68,6 +57,7 @@ type Request =
 			readonly type: "UpdateDeployment";
 			readonly params: { readonly id: string; readonly config: ManagedConfig };
 	  }
+	| { readonly endpoint: "write"; readonly type: "DeleteDeployment"; readonly params: { readonly id: string } }
 	| {
 			readonly endpoint: "execute";
 			readonly type: "Deploy";
@@ -78,7 +68,7 @@ type Update =
 	| { readonly id: string; readonly status: "Queued" | "InProgress" }
 	| { readonly id: string; readonly status: "Complete"; readonly success: boolean };
 
-type ContainerProcess =
+export type ContainerProcess =
 	| { readonly kind: "service" }
 	| { readonly kind: "once"; readonly entrypoint: string | null; readonly argv: readonly string[] };
 
@@ -113,7 +103,7 @@ function mongoId(value: unknown): string {
 	return string(record(record(value, "resource")._id, "_id").$oid, "_id.$oid");
 }
 
-async function loadEndpoint(host: HostConfig): Promise<Endpoint> {
+export async function loadEndpoint(host: HostConfig): Promise<Endpoint> {
 	const { endpoint, endpointsDir } = host.komodo;
 	const path = join(endpointsDir, `${endpoint}.toml`);
 	let parsed: unknown;
@@ -236,34 +226,7 @@ async function requestOrAbsent(endpoint: Endpoint, operation: Request, absent: R
 
 function parseDeployment(value: unknown): Deployment {
 	const resource = record(value, "Deployment");
-	const config = record(resource.config, "Deployment.config");
-	const image = record(config.image, "Deployment.config.image");
-	let imageName: string | null;
-	switch (image.type) {
-		case "Image":
-			imageName = string(record(image.params, "image.params").image, "image.params.image");
-			break;
-		case "Build":
-			imageName = null;
-			break;
-		default:
-			throw new RemoteBuildError({ kind: "komodo-variant", variant: "image" });
-	}
-	return {
-		id: mongoId(resource),
-		name: string(resource.name, "Deployment.name"),
-		config: {
-			server: string(config.server_id, "server_id"),
-			swarm: string(config.swarm_id, "swarm_id"),
-			image: imageName,
-			command: string(config.command, "command"),
-			volumes: string(config.volumes, "volumes"),
-			environment: string(config.environment, "environment"),
-			extraArgs: array(config.extra_args, "extra_args").map((arg) => string(arg, "extra_args entry")),
-			restart: string(config.restart, "restart"),
-			skipSecretInterp: boolean(config.skip_secret_interp, "skip_secret_interp"),
-		},
-	};
+	return { id: mongoId(resource), name: string(resource.name, "Deployment.name") };
 }
 
 function parseUpdate(value: unknown): Update {
@@ -292,7 +255,7 @@ function commandWord(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function managedConfig(spec: ContainerSpec, process: ContainerProcess, server: string): ManagedConfig {
+function managedConfig(spec: ContainerSpec, process: ContainerProcess, label: string, server: string): ManagedConfig {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(spec.name)) throw new RemoteBuildError({ kind: "komodo-value", reason: "name" });
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]*$/.test(spec.image)) throw new RemoteBuildError({ kind: "komodo-value", reason: "image" });
 	if (spec.workdir !== null && !spec.workdir.startsWith("/")) throw new RemoteBuildError({ kind: "komodo-value", reason: "workdir" });
@@ -310,7 +273,11 @@ function managedConfig(spec: ContainerSpec, process: ContainerProcess, server: s
 			return `${name}=${shellWord(spec.env[name]!)}`;
 		})
 		.join("\n");
-	const extraArgs = spec.workdir === null ? [] : ["--workdir", shellWord(spec.workdir)];
+	const extraArgs = [
+		...["--label", label],
+		...(process.kind === "service" ? ["--init", "--rm"] : []),
+		...(spec.workdir === null ? [] : ["--workdir", shellWord(spec.workdir)]),
+	];
 	if (process.kind === "once" && process.entrypoint !== null) extraArgs.push("--entrypoint", shellWord(process.entrypoint));
 	return {
 		server_id: server,
@@ -320,48 +287,12 @@ function managedConfig(spec: ContainerSpec, process: ContainerProcess, server: s
 		volumes: volumes.length === 0 ? "" : `${volumes.join("\n")}\n`,
 		environment: environment ? `${environment}\n` : "",
 		extra_args: extraArgs,
-		restart: process.kind === "service" ? "unless-stopped" : "no",
+		restart: "no",
 		skip_secret_interp: true,
 	};
 }
 
-function matches(current: Deployment["config"], desired: ManagedConfig): boolean {
-	return (
-		current.server === desired.server_id &&
-		current.swarm === desired.swarm_id &&
-		current.image === desired.image.params.image &&
-		current.command === desired.command &&
-		current.volumes === desired.volumes &&
-		current.environment === desired.environment &&
-		current.restart === desired.restart &&
-		current.skipSecretInterp === desired.skip_secret_interp &&
-		current.extraArgs.length === desired.extra_args.length &&
-		current.extraArgs.every((arg, index) => arg === desired.extra_args[index])
-	);
-}
-
-async function containerState(endpoint: Endpoint, deployment: string): Promise<string> {
-	const response = record(
-		await request(endpoint, { endpoint: "read", type: "GetDeploymentContainer", params: { deployment } }),
-		"GetDeploymentContainer",
-	);
-	return string(response.state, "GetDeploymentContainer.state");
-}
-
-async function containerStateOrAbsent(endpoint: Endpoint, deployment: string): Promise<string | undefined> {
-	const response = await requestOrAbsent(
-		endpoint,
-		{
-			endpoint: "read",
-			type: "GetDeploymentContainer",
-			params: { deployment },
-		},
-		/Did not find any Deployment matching/,
-	);
-	return response === undefined ? undefined : string(record(response, "GetDeploymentContainer").state, "GetDeploymentContainer.state");
-}
-
-async function deploy(endpoint: Endpoint, deployment: string): Promise<void> {
+export async function deploy(endpoint: Endpoint, deployment: string): Promise<void> {
 	let update = parseUpdate(
 		await request(endpoint, {
 			endpoint: "execute",
@@ -378,24 +309,28 @@ async function deploy(endpoint: Endpoint, deployment: string): Promise<void> {
 	if (!update.success) throw new RemoteBuildError({ kind: "deployment-failed", deployment, update: update.id });
 }
 
-async function waitRunning(endpoint: Endpoint, deployment: string): Promise<void> {
-	const runningDeadline = Date.now() + 60_000;
-	let state = await containerState(endpoint, deployment);
-	while (state !== "running") {
-		if (Date.now() >= runningDeadline) throw new RemoteBuildError({ kind: "deployment-not-running", deployment, state });
+export async function waitRunning(endpoint: Endpoint, host: HostConfig, container: string): Promise<void> {
+	const deadline = Date.now() + 60_000;
+	for (;;) {
+		const inspected = await inspectContainer(endpoint, host, container);
+		if (inspected !== undefined && boolean(inspected.Running, "State.Running")) return;
+		if (Date.now() >= deadline) {
+			const state = inspected === undefined ? "absent" : string(inspected.Status, "State.Status");
+			throw new RemoteBuildError({ kind: "deployment-not-running", deployment: container, state });
+		}
 		await Bun.sleep(1_000);
-		state = await containerState(endpoint, deployment);
 	}
 }
 
-async function upsertDeployment(
+export async function upsertDeployment(
 	endpoint: Endpoint,
 	host: HostConfig,
 	spec: ContainerSpec,
 	process: ContainerProcess,
-): Promise<{ deployment: Deployment; fresh: boolean }> {
+	label: string,
+): Promise<string> {
 	const server = await request(endpoint, { endpoint: "read", type: "GetServer", params: { server: host.komodo.server } });
-	const desired = managedConfig(spec, process, mongoId(server));
+	const desired = managedConfig(spec, process, label, mongoId(server));
 	const resources = array(
 		await request(endpoint, {
 			endpoint: "read",
@@ -406,28 +341,15 @@ async function upsertDeployment(
 	).map(parseDeployment);
 	const existing = resources.find((deployment) => deployment.name === spec.name);
 	if (existing === undefined) {
-		return {
-			deployment: parseDeployment(
-				await request(endpoint, { endpoint: "write", type: "CreateDeployment", params: { name: spec.name, config: desired } }),
-			),
-			fresh: true,
-		};
+		const params = { name: spec.name, config: desired };
+		return parseDeployment(await request(endpoint, { endpoint: "write", type: "CreateDeployment", params })).id;
 	}
-	if (matches(existing.config, desired)) return { deployment: existing, fresh: false };
-	return {
-		deployment: parseDeployment(
-			await request(endpoint, { endpoint: "write", type: "UpdateDeployment", params: { id: existing.id, config: desired } }),
-		),
-		fresh: true,
-	};
+	await request(endpoint, { endpoint: "write", type: "UpdateDeployment", params: { id: existing.id, config: desired } });
+	return existing.id;
 }
 
-export async function ensureContainer(host: HostConfig, spec: ContainerSpec, mode: "ensure" | "redeploy"): Promise<void> {
-	const endpoint = await loadEndpoint(host);
-	const { deployment, fresh } = await upsertDeployment(endpoint, host, spec, { kind: "service" });
-	if (mode === "ensure" && !fresh && (await containerState(endpoint, deployment.id)) === "running") return;
-	await deploy(endpoint, deployment.id);
-	await waitRunning(endpoint, deployment.id);
+export async function deleteDeployment(endpoint: Endpoint, id: string): Promise<void> {
+	await request(endpoint, { endpoint: "write", type: "DeleteDeployment", params: { id } });
 }
 
 async function inspectContainer(endpoint: Endpoint, host: HostConfig, container: string): Promise<Record<string, unknown> | undefined> {
@@ -443,71 +365,38 @@ async function inspectContainer(endpoint: Endpoint, host: HostConfig, container:
 	return response === undefined ? undefined : record(record(response, "InspectDockerContainer").State, "State");
 }
 
-export async function runOnce(
+export async function waitExited(
+	endpoint: Endpoint,
 	host: HostConfig,
-	spec: ContainerSpec,
-	command: { readonly entrypoint: string | null; readonly argv: readonly string[] },
-	options: { readonly timeoutMs: number; readonly signal?: AbortSignal },
-): Promise<OnceResult> {
-	const endpoint = await loadEndpoint(host);
-	const { deployment } = await upsertDeployment(endpoint, host, spec, { kind: "once", ...command });
-	await deploy(endpoint, deployment.id);
-	const deadline = Date.now() + options.timeoutMs;
-	let exitState: Record<string, unknown> | undefined;
+	container: string,
+	options: { readonly timeoutMs: number; readonly signal: AbortSignal },
+): Promise<number> {
+	const { timeoutMs, signal } = options;
+	const deadline = Date.now() + timeoutMs;
 	for (;;) {
-		if (options.signal?.aborted) throw new RemoteBuildError({ kind: "container-aborted", name: spec.name });
-		const state = await containerStateOrAbsent(endpoint, deployment.id);
-		if (state === undefined || state === "not_deployed") throw new RemoteBuildError({ kind: "container-disappeared", name: spec.name });
-		let status = state;
-		if (status === "unknown") {
-			const inspected = await inspectContainer(endpoint, host, spec.name);
-			if (inspected === undefined) throw new RemoteBuildError({ kind: "container-disappeared", name: spec.name });
-			status = string(inspected.Status, "State.Status");
-			if (status === "exited" || status === "dead") exitState = inspected;
+		if (signal.aborted) throw new RemoteBuildError({ kind: "container-aborted", name: container });
+		const state = await inspectContainer(endpoint, host, container);
+		if (state === undefined) throw new RemoteBuildError({ kind: "container-disappeared", name: container });
+		if (state.Status === "exited" || state.Status === "dead") return number(state.ExitCode, "State.ExitCode");
+		if (Date.now() >= deadline) {
+			throw new RemoteBuildError({ kind: "container-timeout", name: container, minutes: Math.round(timeoutMs / 60_000) });
 		}
-		if (status === "exited" || status === "dead") break;
-		if (Date.now() >= deadline)
-			throw new RemoteBuildError({ kind: "container-timeout", name: spec.name, minutes: Math.round(options.timeoutMs / 60_000) });
-		await Bun.sleep(2_000);
+		await setTimeout(2_000, undefined, { signal }).catch(() => {});
 	}
-	const state = exitState ?? (await inspectContainer(endpoint, host, spec.name));
-	if (state === undefined) throw new RemoteBuildError({ kind: "container-disappeared", name: spec.name });
+}
+
+export async function containerOutput(endpoint: Endpoint, host: HostConfig, container: string): Promise<OnceResult["output"]> {
 	const log = record(
 		await request(endpoint, {
 			endpoint: "read",
 			type: "GetContainerLog",
-			params: { server: host.komodo.server, container: spec.name, tail: 300, timestamps: false },
+			params: { server: host.komodo.server, container, tail: 300, timestamps: false },
 		}),
 		"GetContainerLog",
 	);
 	const stdout = string(log.stdout, "GetContainerLog.stdout");
 	const stderr = string(log.stderr, "GetContainerLog.stderr");
-	return {
-		exitCode: number(state.ExitCode, "State.ExitCode"),
-		output: [stdout.trimEnd(), stderr && `[stderr]\n${stderr.trimEnd()}`].filter((part) => part !== "").join("\n"),
-	};
-}
-
-export async function buildImage(
-	host: HostConfig,
-	spec: ImageBuildSpec,
-	options: { readonly timeoutMs: number; readonly signal?: AbortSignal },
-): Promise<OnceResult> {
-	return runOnce(
-		host,
-		{
-			name: spec.name,
-			image: "docker:cli",
-			workdir: null,
-			mounts: ["/var/run/docker.sock:/var/run/docker.sock", `${spec.contextPath}:/ctx:ro`],
-			env: {},
-		},
-		{
-			entrypoint: "docker",
-			argv: ["build", "--progress=plain", "--tag", spec.image, "--file", `/ctx/${spec.dockerfile}`, "/ctx"],
-		},
-		options,
-	);
+	return [stdout.trimEnd(), stderr && `[stderr]\n${stderr.trimEnd()}`].filter((part) => part !== "").join("\n");
 }
 
 export async function imageExists(host: HostConfig, image: string): Promise<boolean> {
@@ -525,14 +414,8 @@ export async function imageExists(host: HostConfig, image: string): Promise<bool
 }
 
 export async function containerRunning(host: HostConfig, name: string): Promise<boolean> {
-	const endpoint = await loadEndpoint(host);
-	const state = await containerStateOrAbsent(endpoint, name);
-	if (state === undefined || state === "not_deployed") return false;
-	if (state === "unknown") {
-		const inspected = await inspectContainer(endpoint, host, name);
-		return inspected !== undefined && boolean(inspected.Running, "State.Running");
-	}
-	return state === "running" || state === "paused" || state === "restarting" || state === "stopping" || state === "removing";
+	const inspected = await inspectContainer(await loadEndpoint(host), host, name);
+	return inspected !== undefined && boolean(inspected.Running, "State.Running");
 }
 
 export async function komodoReachable(host: HostConfig): Promise<void> {

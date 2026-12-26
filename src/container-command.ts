@@ -68,16 +68,25 @@ export const CONTAINER_COMMAND_RULES = [
 	"- bash ends the command after 300 s, also in the background, unless you pass `timeout` (seconds, at most 3600): set it for installs, builds and test suites. A command cut off by that deadline or by cancelling can keep running in the container.",
 ].join("\n");
 
-export function subagentGuide(target: ContainerTarget): string {
+export interface GuideOptions {
+	readonly prepareTool: "remote_env_init" | "remote_env_build_image";
+	readonly hostCopy: "kept" | "deleted";
+}
+
+export function subagentGuide(target: ContainerTarget, { prepareTool, hostCopy }: GuideOptions): string {
 	return [
-		`Run this worktree's project commands in its remote-build container ${target.container} (working directory ${target.workdir}) with bash, in exactly this form:`,
+		`Run this worktree's project commands in your own remote-build container ${target.container} (working directory ${target.workdir}) with bash, in exactly this form:`,
 		"",
 		"```",
 		containerCommand(target),
 		"```",
 		"",
 		CONTAINER_COMMAND_RULES,
-		"- An error with `No such container` or `is not running` means the container is missing or stopped: call remote_env_init, then repeat the command.",
+		`- Only you use this container. It starts with your first command, or with a call of ${prepareTool}, and is deleted when you hand in your result: finish what runs in it first. A command still running then, also one handed to another agent, ends with it.`,
+		hostCopy === "kept"
+			? "- If you are woken later, your next command makes it again from its image. Files in the working directory are still there; programs and files elsewhere are gone."
+			: "- If you are woken later, your next command syncs the worktree again and makes the container again from its image. Files that existed only in the container, also in its working directory, are gone.",
+		`- An error with \`No such container\` or \`is not running\`, or a refusal because the image is missing: call ${prepareTool}, then repeat the command.`,
 		"- Local edits reach the container before your next bash call; files created in the container are not copied back.",
 		"- While the environment is being prepared a call waits. If it is refused because omp-remote-build timed out, the preparation is still going on: repeat the call.",
 	].join("\n");

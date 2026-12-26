@@ -10,7 +10,7 @@ import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { startLoopbackHost } from "../tests/loopback-host.ts";
 import { CONFIG_PATH } from "./config.ts";
-import { containerNameFor, envIdFor } from "./environment.ts";
+import { envIdFor } from "./environment.ts";
 import remoteBuild from "./index.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
 import { shQuote } from "./remote-files.ts";
@@ -109,7 +109,9 @@ sessionManager.appendSessionInit({ systemPrompt: [], task: "t", tools: [], isola
 const agent = { kind: "sub", id: "0-Task", name: "task", depth: 1, parentId: "Main" };
 const ctx = stubExtensionContext({ cwd, sessionManager, agent, model: undefined, ui: createNoOpUIContext(() => false) });
 await handlers.get("session_start")({ type: "session_start" }, ctx);
-const gate = await handlers.get("tool_call")({ type: "tool_call", toolName: "read", toolCallId: "t0", input: {} }, ctx);
+const prompted = await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "x" }, ctx);
+const command = /docker exec -i \\S+/.exec(prompted.message.content)[0];
+const gate = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", toolCallId: "t0", input: { command } }, ctx);
 if (gate !== undefined) throw new Error(gate.reason);
 const flushed = [];
 for (const toolName of toolNames) {
@@ -117,7 +119,8 @@ for (const toolName of toolNames) {
 	await handlers.get("tool_result")({ type: "tool_result", toolName, toolCallId: "t1", input: {}, content: [], isError: false }, ctx);
 	if (readFileSync(log, "utf8") === "flush\\n") flushed.push(toolName);
 }
-console.log(JSON.stringify(flushed));`;
+console.log(JSON.stringify(flushed));
+process.exit(0);`;
 
 interface GitTrace {
 	readonly git: string[];
@@ -305,7 +308,7 @@ test("a tool that may have written to the worktree is followed by a sync flush, 
 	);
 	const loopback = await startLoopbackHost(
 		{ backend: "tui", cwd, homeDir: run, agentDir, providerBaseUrl: "", observeUrl: "", env },
-		{ flushMs: 0, deployMs: 0, failRedeploy: false },
+		{ flushMs: 0, deployMs: 0, failDeploy: false },
 	);
 	try {
 		const hostFile = join(agentDir, "remote-build.json");
@@ -339,31 +342,6 @@ test("/worktree inside a project is refused with an error when the build host ch
 		expect(refused).toEqual({ handled: true });
 		expect(harness.notices).toEqual([expect.stringMatching(/^error: /)]);
 		expect(harness.notices[0]).toContain(hostConfig);
-	});
-});
-
-test("an isolated subagent starts preparing its worktree at session start, a plain subagent and a main session do not", async () => {
-	await withoutHostConfig(async (hostConfig) => {
-		const outcomes: [Spawned, unknown][] = [];
-		for (const [spawned, cwd] of [
-			["isolated subagent", worktree],
-			["plain subagent", main],
-			["main", main],
-		] as const) {
-			const plugin = loadPlugin();
-			const harness = context(cwd, "task", spawned);
-			await fire(plugin, "session_start", { type: "session_start" }, harness);
-			outcomes.push([
-				spawned,
-				await fire(plugin, "tool_call", { type: "tool_call", toolName: "read", toolCallId: "t1", input: {} }, harness),
-			]);
-			expect(harness.notices).toEqual([]);
-		}
-		expect(outcomes).toEqual([
-			["isolated subagent", { block: true, reason: expect.stringContaining(hostConfig) }],
-			["plain subagent", undefined],
-			["main", undefined],
-		]);
 	});
 });
 
@@ -415,7 +393,6 @@ test("a subagent in a worktree is told its container command and refused contain
 			[worktree, "main", "main"],
 			[plain, "task", "plain subagent"],
 			[main, "task", "plain subagent"],
-			[worktree, PREPARER_AGENT_NAME, "plain subagent"],
 		] as const) {
 			const plugin = loadPlugin();
 			const harness = context(cwd, name, spawned);
@@ -426,8 +403,8 @@ test("a subagent in a worktree is told its container command and refused contain
 		const plugin = loadPlugin();
 		const harness = context(worktree, "task", "plain subagent");
 		await fire(plugin, "session_start", { type: "session_start" }, harness);
-		const container = containerNameFor(envIdFor(realpathSync(worktree)));
 		const reminder = reminderOf(await prompted(plugin, harness));
+		const container = new RegExp(`rb-${envIdFor(realpathSync(worktree))}-0-task-[0-9a-f]{8}`).exec(reminder)?.[0];
 		expect(reminder).toStartWith('<system-reminder source="omp-remote-build/tools">');
 		expect(reminder).toContain(
 			`\`\`\`\nssh -o BatchMode=yes 'me@build host' docker exec -i ${container} bash -s <<'CONTAINER_COMMANDS'\n<commands>\nCONTAINER_COMMANDS\n\`\`\``,
@@ -442,7 +419,7 @@ test("a subagent in a worktree is told its container command and refused contain
 	});
 });
 
-test("a missing or invalid host config is named in a subagent's reminder and leaves its bash calls alone", async () => {
+test("a missing or invalid host config is named in a subagent's reminder", async () => {
 	await withoutHostConfig(async (hostConfig) => {
 		for (const [text, detail] of [
 			[undefined, hostConfig],
@@ -455,10 +432,6 @@ test("a missing or invalid host config is named in a subagent's reminder and lea
 			const reminder = reminderOf(await prompted(plugin, harness));
 			expect(reminder).toContain("Project commands cannot run in this worktree's remote-build container: ");
 			expect(reminder).toContain(detail);
-			const command = `ssh host docker exec -i ${containerNameFor(envIdFor(realpathSync(worktree)))} sh -s`;
-			expect(
-				await fire(plugin, "tool_call", { type: "tool_call", toolName: "bash", toolCallId: "t1", input: { command } }, harness),
-			).toBeUndefined();
 			expect(harness.notices).toEqual([]);
 		}
 	});

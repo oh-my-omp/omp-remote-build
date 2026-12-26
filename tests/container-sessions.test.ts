@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -152,10 +153,13 @@ describe("container_exec", () => {
 		expect(clientPids()).toEqual([]);
 	});
 
-	test("refuses a container that is not running", async () => {
-		const main = await plugin({ ensureEnv: async (cwd) => ({ ...(await world.ensureEnv(cwd)), container: "rb-absent" }) });
-		await expect(main.exec()).rejects.toThrow("Container rb-absent is not running. Call remote_env_init");
-		expect(clientPids()).toEqual([]);
+	test("starts the container again when it was removed", async () => {
+		const main = await plugin();
+		const { container } = await world.ensureEnv(world.cwd);
+		await rm(path.join(world.root, "loopback-containers", container));
+		const id = idOf((await main.open({ input: "echo back-$((40+2))\n" })).result);
+		expect(await shows(main, id, "back-42")).toBe(true);
+		expect(await world.containers()).toEqual([container]);
 	});
 
 	test("without omp-actual-terminal names the missing plugin before it prepares anything", async () => {
