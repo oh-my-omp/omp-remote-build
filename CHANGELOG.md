@@ -45,6 +45,12 @@
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 - Several sync sessions created for one worktree at the same moment no longer make every later preparation fail
 
+## [0.4.1] - 2026-12-26
+
+### Changed
+
+- Updated the shared copies of `context-delta.ts`, `internal-url.ts`, `tool-entry.ts` to oh-my-omp/shared@b91d813.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

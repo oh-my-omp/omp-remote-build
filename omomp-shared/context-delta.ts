@@ -91,6 +91,10 @@ function inContext(ctx: DeltaContext, source: string): Effective {
 	return effective;
 }
 
+export function hasEffectiveBlock(ctx: DeltaContext, source: string): boolean {
+	return inContext(ctx, source).kind === "text";
+}
+
 function nextText(source: string, effective: Effective, wanted: Delta): string | undefined {
 	switch (wanted.kind) {
 		case "none":
