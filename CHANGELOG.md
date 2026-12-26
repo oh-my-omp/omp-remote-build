@@ -14,10 +14,11 @@
 - A container session ends when the main agent's conversation ends, is switched or is branched
 - Only the main agent can send a container session input or end it; every agent of the conversation can read it
 - The main agent can have 64 terminals open, container sessions and local terminals together; with 64 open, `container_exec` is refused instead of ending an older session
+- Every agent has a build container and Komodo Deployment of its own, named `rb-<worktree id>-<agent>-<tag>` instead of `rb-<worktree id>`, and both are deleted when the agent ends: the main agent's when the conversation ends, is switched or is branched, a subagent's when it hands in its result, and containers also when omp quits or crashes. Containers, Komodo records and sync sessions left by older versions are not removed; delete them yourself
 
 ### Added
 
-- A subagent in a remote-build worktree is told once how to run commands in that worktree's container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code. A command still running after 60 s returns a job ID first and delivers both when it ends; `bash` ends a command after 300 s, also in the background, unless its `timeout` parameter, at most 3600, says otherwise
+- A subagent in a remote-build worktree, the preparer included, is told once how to run commands in its own container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id>-<agent>-<tag> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code. A command still running after 60 s returns a job ID first and delivers both when it ends; `bash` ends a command after 300 s, also in the background, unless its `timeout` parameter, at most 3600, says otherwise
 - `monitor` and the exit wake of `set_on_exit` work for container sessions
 - A container session's history and final screen are kept with the conversation and stay readable at its `term://` address after it closes and after the conversation is resumed; without a session file (`--no-session`) they are readable until omp quits
 
@@ -28,12 +29,21 @@
 - A subagent's `remote_env_init` report says to run project commands with `bash`
 - A container session closes as soon as its shell exits; its final screen is in the result of the call that saw the exit and at its `term://` address
 - A container session reports the exit code of its shell instead of the local client's
+- A container starts at its first use instead of when a session starts, from the image that already exists, and a container that is missing is made again. When there is no image yet, the call says to run `remote_env_init`; `/wt` then only syncs the files
+- A preparation that failed is tried again at the next use instead of blocking the worktree until restart
+- Other tools are no longer blocked while an environment is being prepared or after it failed; only commands for the agent's own container wait
+- `remote_env_init` recreates only the calling agent's container, and the preparer works in a container of its own
+- After the bootstrap command succeeded for a copy of the worktree and an image, the container of an agent that starts later does not repeat it. Agents that start at the same time before that each run it, and every `remote_env_init` runs it again
+- `.omp/remote-build.json` is read again at every preparation
+- A subagent with an isolated worktree removes its sync session and remote copy when it ends
+- What can stay behind: after omp crashes, the Komodo record (delete it in Komodo); when omp quits during a deploy, possibly the record; after a dropped network, the container until the build host notices; a subagent that ends its turn without handing in a result gets a new container when it goes on
 
 ### Fixed
 
 - Every `container_exec` starts a shell of its own in the container. Sessions in one container used to share one shell, with its directory, variables, input and screen
 - When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
+- Several sync sessions created for one worktree at the same moment no longer make every later preparation fail
 
 ## [0.4.1] - 2026-12-26
 

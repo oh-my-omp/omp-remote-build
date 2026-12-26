@@ -1,4 +1,4 @@
-import { writeSync } from "node:fs";
+import { lstatSync, writeSync } from "node:fs";
 import { sessionGroups } from "omp-actual-terminal/src/session-processes.ts";
 
 const size = { cols: process.stdout.columns, rows: process.stdout.rows };
@@ -34,6 +34,14 @@ function docker(port: string, cwd: string, variable: string, shell: string): Pro
 	return exit.promise;
 }
 
+async function exec(container: string, cwd: string, shell: string): Promise<number> {
+	const child = Bun.spawn([shell, "-s"], { cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+	setInterval(() => {
+		if (lstatSync(container, { throwIfNoEntry: false }) === undefined) child.kill("SIGKILL");
+	}, 20).unref();
+	return child.exited;
+}
+
 async function environ(shells: string, wanted: string): Promise<number> {
 	for (const line of (await Bun.file(shells).text()).split("\n")) {
 		const [variable, pid] = line.split(" ");
@@ -48,6 +56,8 @@ function run([mode, ...args]: readonly string[]): Promise<number> {
 			return ssh(args.join(" "));
 		case "docker":
 			return docker(args[0]!, args[1]!, args[2]!, args[3]!);
+		case "exec":
+			return exec(args[0]!, args[1]!, args[2]!);
 		case "environ":
 			return environ(args[0]!, args[1]!);
 		default:

@@ -20,6 +20,7 @@ async function spawn(
 	stdin: StdinSource | undefined,
 	stdout: OutputSink,
 	stderr: OutputSink,
+	holding?: number,
 ): Promise<{ code: number; stdout: string | undefined; stderr: string | undefined }> {
 	const handles: FileHandle[] = [];
 	const output = async (sink: OutputSink): Promise<Stdout> => {
@@ -48,7 +49,11 @@ async function spawn(
 				}
 			}
 		}
-		const proc = Bun.spawn([...argv], { stdin: input, stdout: await output(stdout), stderr: await output(stderr) });
+		const stdio = [input, await output(stdout), await output(stderr)] as const;
+		const proc =
+			holding === undefined
+				? Bun.spawn([...argv], { stdio: [...stdio] })
+				: Bun.spawn(["sh", "-c", '"$@" 3>&-; exit $?', "sh", ...argv], { stdio: [...stdio, holding] });
 		const [out, err, code] = await Promise.all([captured(proc.stdout), captured(proc.stderr), proc.exited]);
 		return { code, stdout: out, stderr: err };
 	} finally {
@@ -64,7 +69,7 @@ export async function runResult(
 	return { code: result.code, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
-export type RunOptions = { readonly stdin?: StdinSource; readonly stderr?: OutputSink };
+export type RunOptions = { readonly stdin?: StdinSource; readonly stderr?: OutputSink; readonly holding?: number };
 
 export function run(argv: readonly string[], options?: RunOptions & { readonly stdout?: "capture" }): Promise<string>;
 export function run(argv: readonly string[], options: RunOptions & { readonly stdout: Exclude<OutputSink, "capture"> }): Promise<undefined>;
@@ -72,7 +77,7 @@ export async function run(
 	argv: readonly string[],
 	options: RunOptions & { readonly stdout?: OutputSink } = {},
 ): Promise<string | undefined> {
-	const result = await spawn(argv, options.stdin, options.stdout ?? "capture", options.stderr ?? "capture");
+	const result = await spawn(argv, options.stdin, options.stdout ?? "capture", options.stderr ?? "capture", options.holding);
 	if (result.code !== 0) {
 		const output = result.stderr?.trim() || result.stdout?.trim() || "";
 		throw new RemoteBuildError({ kind: "command-exit", command: argv.slice(0, 3).join(" "), code: result.code, output });

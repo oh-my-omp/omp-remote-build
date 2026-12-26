@@ -1,6 +1,6 @@
 import { spyOn } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,11 +22,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
 import { stubExtensionContext } from "../omomp-shared/host-stub.ts";
+import { createAgentEnvironments } from "../src/agent-environments.ts";
 import { loadConfig } from "../src/config.ts";
 import { registerContainerTools } from "../src/container-tools.ts";
-import { envContainerSpec, prepareEnv } from "../src/environment.ts";
-import { ensureContainer } from "../src/komodo.ts";
-import type { PreparedEnv } from "../src/types.ts";
+import { BASE_IMAGE } from "../src/project.ts";
+import type { AgentName, PreparedEnv, Project } from "../src/types.ts";
 import { LOOPBACK_IMAGE, LOOPBACK_PROMPT, startLoopbackHost } from "./loopback-host.ts";
 
 export const TERMINAL_ID = /^[0-9a-f]{16}$/;
@@ -38,13 +38,27 @@ export interface HeldPreparation {
 	release(): void;
 }
 
+interface Gate {
+	readonly reached: () => void;
+	readonly open: Promise<void>;
+}
+
 export interface ContainerWorld {
 	readonly root: string;
 	readonly cwd: string;
 	readonly ensureEnv: (cwd: string) => Promise<PreparedEnv>;
 	addWorktree(name: string): Promise<string>;
 	holdPreparation(): HeldPreparation;
+	holdCreation(): HeldPreparation;
 	redeploy(): Promise<void>;
+	containers(): Promise<string[]>;
+	records(): Promise<string[]>;
+	syncs(): Promise<string[]>;
+	created(): Promise<string[]>;
+	syncCreations(): Promise<number>;
+	dropNextDeploy(fate: "lost" | "late"): void;
+	holdSyncCreation(): Promise<{ readonly creator: Promise<number>; release(): Promise<void> }>;
+	readonly images: Set<string>;
 	dispose(): Promise<void>;
 }
 
@@ -91,34 +105,47 @@ export async function openWorld(): Promise<ContainerWorld> {
 	const cwd = path.join(root, "worktree");
 	const agentDir = path.join(root, "agent");
 	await mkdir(agentDir);
-	let gate: { readonly reached: () => void; readonly open: Promise<void> } | undefined;
+	const images = new Set([BASE_IMAGE]);
+	let gate: Gate | undefined;
+	let created: Gate | undefined;
+	let dropping: "lost" | "late" | undefined;
 	const loopback = await startLoopbackHost(
 		{ backend: "tui", cwd, homeDir: root, agentDir, providerBaseUrl: "", observeUrl: "", env: hostEnv() },
 		{
 			flushMs: 0,
 			deployMs: 0,
-			failRedeploy: false,
+			failDeploy: false,
+			images,
+			dropDeploy: () => {
+				const drop = dropping;
+				dropping = undefined;
+				return drop;
+			},
+			creating: async () => {
+				created?.reached();
+				await created?.open;
+			},
 			containerState: async () => {
 				gate?.reached();
 				await gate?.open;
 			},
 		},
 	);
+	const creations = path.join(root, "loopback-mutagen/creations");
+	await Promise.all([creations, path.join(root, "loopback-created")].map((file) => writeFile(file, "")));
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
 	const restoreShell = await useUncachedShell(root, loopback.env?.PATH);
 	const restoreSpawn = spawnWithCurrentEnv();
-	const prepared = new Map<string, Promise<PreparedEnv>>();
-	const prepare = async (worktree: string): Promise<PreparedEnv> => {
+	const own = createAgentEnvironments({ name: "world-0" as AgentName, image: "project", ownWorktree: undefined });
+	const projectOf = async (worktree: string): Promise<Project> => {
 		const config = await loadConfig(worktree);
 		if (config === undefined) throw new Error(`${worktree} is not a remote-build project`);
-		return prepareEnv(worktree, config);
+		return { root: worktree, config };
 	};
-	const ensureEnv = (worktree: string): Promise<PreparedEnv> => {
-		const env = prepared.get(worktree) ?? prepare(worktree);
-		prepared.set(worktree, env);
-		return env;
-	};
+	const ensureEnv = async (worktree: string): Promise<PreparedEnv> => own.verified(await projectOf(worktree), own.life());
+	const lines = async (file: string): Promise<string[]> => (await readFile(path.join(root, file), "utf8")).split("\n").filter(Boolean);
+	const names = async (directory: string): Promise<string[]> => (await readdir(path.join(root, directory))).sort();
 	return {
 		root,
 		cwd,
@@ -145,9 +172,46 @@ export async function openWorld(): Promise<ContainerWorld> {
 		},
 		redeploy: async () => {
 			const env = await ensureEnv(cwd);
-			await ensureContainer(env.host, envContainerSpec(env, LOOPBACK_IMAGE), "redeploy");
+			await own.replace(env, LOOPBACK_IMAGE, own.life());
+		},
+		containers: () => names("loopback-containers"),
+		records: () => names("loopback-deployments"),
+		syncs: async () => (await names("loopback-mutagen")).filter((name) => name.endsWith(".from")),
+		created: () => lines("loopback-created"),
+		syncCreations: async () => (await lines("loopback-mutagen/creations")).length,
+		dropNextDeploy: (fate) => {
+			dropping = fate;
+		},
+		holdSyncCreation: async () => {
+			const held = path.join(root, "loopback-mutagen/held");
+			const pids = async (): Promise<number[]> => (await readFile(creations, "utf8")).split("\n").filter(Boolean).map(Number);
+			const before = (await pids()).length;
+			await writeFile(held, "");
+			return {
+				creator: (async () => {
+					await waitFor(async () => (await pids()).length > before, 10_000);
+					const pid = (await pids())[before];
+					if (pid === undefined) throw new Error("no sync session was being created");
+					return pid;
+				})(),
+				release: () => rm(held),
+			};
+		},
+		images,
+		holdCreation: () => {
+			const reached = Promise.withResolvers<void>();
+			const open = Promise.withResolvers<void>();
+			created = { reached: reached.resolve, open: open.promise };
+			return {
+				reached: reached.promise,
+				release: () => {
+					created = undefined;
+					open.resolve();
+				},
+			};
 		},
 		dispose: async () => {
+			await own.end();
 			restoreDirs();
 			restoreSpawn();
 			restoreShell();
@@ -276,7 +340,7 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 	}
 	extensions.push(
 		await loadExtensionFromFactory(
-			(pi) => registerContainerTools(pi, options.ensureEnv ?? world.ensureEnv),
+			(pi) => registerContainerTools(pi, (ctx) => (options.ensureEnv ?? world.ensureEnv)(ctx.cwd)),
 			cwd,
 			events,
 			runtime,

@@ -3,14 +3,12 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RemoteBuildError } from "./diagnostics.ts";
-import { containerRunning, ensureContainer, komodoReachable, runOnce } from "./komodo.ts";
-import type { ContainerSpec, HostConfig } from "./types.ts";
+import { containerOutput, containerRunning, komodoReachable, loadEndpoint, waitExited } from "./komodo.ts";
+import type { HostConfig } from "./types.ts";
 
 const BAO_PATH = "kv/test/creds";
 const ENDPOINT = "core-probe";
 const SCRIPT_PROLOGUE = `#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\n`;
-const STATE_POLL_BYTES = 64;
-const INSPECT_BYTES = 4096;
 
 const previousLang = process.env.OMOMP_LANG;
 const tempDirs: string[] = [];
@@ -104,45 +102,13 @@ function serve(): { readonly url: string; readonly seen: SeenRequest[]; stop(): 
 	};
 }
 
-function deploymentDoc(spec: ContainerSpec): unknown {
-	return {
-		_id: { $oid: "507f1f77bcf86cd799439011" },
-		name: spec.name,
-		config: {
-			server_id: "server-oid-1",
-			swarm_id: "",
-			image: { type: "Image", params: { image: spec.image } },
-			command: "sleep infinity",
-			volumes: "",
-			environment: "",
-			extra_args: [],
-			restart: "unless-stopped",
-			skip_secret_interp: true,
-		},
-	};
-}
-
-const SERVER = { _id: { $oid: "server-oid-1" } };
-const DEPLOYED = { _id: { $oid: "507f191e810c19729de860ea" }, status: "Complete", success: true };
-
-function inspectDoc(running: boolean, status: string, exitCode: number): unknown {
-	return {
-		Id: "deadbeef".repeat(16),
-		State: { Status: status, Running: running, Paused: false, Restarting: false, Dead: status === "dead", ExitCode: exitCode, Error: "" },
-		Config: { Env: ["PATH=/usr/bin"], Cmd: ["sleep", "infinity"], Labels: { pad: "x".repeat(1024) } },
-		Mounts: [{ Type: "bind", Source: "/srv/remote-build/test", Destination: "/workspace", pad: "y".repeat(1024) }],
-		NetworkSettings: { Networks: { bridge: { pad: "z".repeat(1024) } } },
-	};
+function inspectDoc(status: string, exitCode: number): unknown {
+	return { State: { Status: status, Running: status === "running", ExitCode: exitCode } };
 }
 
 type Scripted =
 	| { readonly kind: "ok"; readonly type: string; readonly body: unknown }
 	| { readonly kind: "absent"; readonly type: string; readonly error: string };
-
-interface Exchange {
-	readonly type: string;
-	readonly bytes: number;
-}
 
 function ok(type: string, body: unknown): Scripted {
 	return { kind: "ok", type, body };
@@ -150,12 +116,12 @@ function ok(type: string, body: unknown): Scripted {
 
 function serveScript(script: readonly Scripted[]): {
 	readonly url: string;
-	readonly exchanges: Exchange[];
+	readonly types: string[];
 	leftover(): string[];
 	stop(): void;
 } {
 	const queue = [...script];
-	const exchanges: Exchange[] = [];
+	const types: string[] = [];
 	const server = Bun.serve({
 		port: 0,
 		async fetch(request) {
@@ -168,53 +134,14 @@ function serveScript(script: readonly Scripted[]): {
 					: next.kind === "ok"
 						? [200, JSON.stringify(next.body)]
 						: [500, JSON.stringify({ error: next.error, trace: [] })];
-			exchanges.push({ type, bytes: Buffer.byteLength(text) });
+			types.push(type);
 			return new Response(text, { status, headers: { "Content-Type": "application/json" } });
 		},
 	});
 	return {
 		url: server.url.origin,
-		exchanges,
-		leftover: () => queue.map((entry) => entry.type),
-		stop: () => {
-			server.stop(true);
-		},
-	};
-}
-
-function pollingViolations(exchanges: readonly Exchange[], polls: { readonly states: number; readonly inspects: number }): string[] {
-	const states = exchanges.filter((exchange) => exchange.type === "GetDeploymentContainer");
-	const inspects = exchanges.filter((exchange) => exchange.type === "InspectDockerContainer");
-	const violations: string[] = [];
-	if (states.length !== polls.states) violations.push(`GetDeploymentContainer: ${states.length} requests for ${polls.states} polls`);
-	if (inspects.length > polls.inspects)
-		violations.push(`InspectDockerContainer: ${inspects.length} requests, at most ${polls.inspects} allowed`);
-	const bytes = [...states, ...inspects].reduce((total, exchange) => total + exchange.bytes, 0);
-	const budget = polls.states * STATE_POLL_BYTES + polls.inspects * INSPECT_BYTES;
-	if (bytes > budget) violations.push(`polling read ${bytes} B, over the ${budget} B budget`);
-	return violations;
-}
-
-function serveDeployment(spec: ContainerSpec): { readonly url: string; readonly types: unknown[]; stop(): void } {
-	const types: unknown[] = [];
-	const responses: Readonly<Record<string, unknown>> = {
-		GetServer: SERVER,
-		ListFullDeployments: [deploymentDoc(spec)],
-		Deploy: DEPLOYED,
-		GetDeploymentContainer: { state: "running" },
-	};
-	const server = Bun.serve({
-		port: 0,
-		async fetch(request) {
-			const body = (await request.json()) as { type?: unknown };
-			types.push(body.type);
-			const response = typeof body.type === "string" ? responses[body.type] : undefined;
-			return response === undefined ? Response.json({ error: "unexpected" }, { status: 500 }) : Response.json(response);
-		},
-	});
-	return {
-		url: server.url.origin,
 		types,
+		leftover: () => queue.map((entry) => entry.type),
 		stop: () => {
 			server.stop(true);
 		},
@@ -256,141 +183,38 @@ test("komodoReachable authenticates with OpenBao values", async () => {
 	}
 });
 
-test("on a running unchanged container ensure leaves it alone and redeploy deploys it again", async () => {
-	const spec: ContainerSpec = { name: "rb-kept", image: "img:test", workdir: null, mounts: [], env: {} };
-	const stub = serveDeployment(spec);
-	const f = fixture(stub.url);
-	try {
-		await ensureContainer(f.host, spec, "ensure");
-		expect(stub.types).not.toContain("Deploy");
-		await ensureContainer(f.host, spec, "redeploy");
-		expect(stub.types).toContain("Deploy");
-	} finally {
-		stub.stop();
-	}
-});
-
-test("containerRunning answers from the deployment state alone and inspects the container only for an unknown state", async () => {
-	const states: readonly (readonly [string, boolean])[] = [
-		["running", true],
-		["paused", true],
-		["restarting", true],
-		["stopping", true],
-		["removing", true],
-		["exited", false],
-		["created", false],
-		["not_deployed", false],
-	];
+test("containerRunning asks docker for the container itself", async () => {
 	const stub = serveScript([
-		...states.map(([state]) => ok("GetDeploymentContainer", { state })),
-		{ kind: "absent", type: "GetDeploymentContainer", error: "Did not find any Deployment matching rb-light" },
-		ok("GetDeploymentContainer", { state: "unknown" }),
-		ok("InspectDockerContainer", inspectDoc(true, "running", 0)),
+		ok("InspectDockerContainer", inspectDoc("running", 0)),
+		ok("InspectDockerContainer", inspectDoc("exited", 1)),
+		{ kind: "absent", type: "InspectDockerContainer", error: "No such container: rb-light" },
 	]);
 	const f = fixture(stub.url);
 	try {
-		const answers: (readonly [string, boolean])[] = [];
-		for (const state of [...states.map(([name]) => name), "absent", "unknown"]) {
-			answers.push([state, await containerRunning(f.host, "rb-light")]);
-		}
-		expect(answers).toEqual([...states, ["absent", false], ["unknown", true]]);
+		const answers = [];
+		for (let index = 0; index < 3; index++) answers.push(await containerRunning(f.host, "rb-light"));
+		expect(answers).toEqual([true, false, false]);
 		expect(stub.leftover()).toEqual([]);
-		expect(pollingViolations(stub.exchanges, { states: states.length + 2, inspects: 1 })).toEqual([]);
 	} finally {
 		stub.stop();
 	}
 });
 
-test("ensureContainer waits for a deploy through the deployment state and never inspects the container", async () => {
-	const matched: ContainerSpec = { name: "rb-light-created", image: "img:test", workdir: null, mounts: [], env: {} };
-	const fresh: ContainerSpec = { name: "rb-light-fresh", image: "img:test", workdir: null, mounts: [], env: {} };
+test("a one-shot container's exit code and log are read after it exited, and its absence is reported", async () => {
 	const stub = serveScript([
-		ok("GetServer", SERVER),
-		ok("ListFullDeployments", [deploymentDoc(matched)]),
-		ok("GetDeploymentContainer", { state: "created" }),
-		ok("Deploy", DEPLOYED),
-		ok("GetDeploymentContainer", { state: "running" }),
-		ok("GetServer", SERVER),
-		ok("ListFullDeployments", []),
-		ok("CreateDeployment", deploymentDoc(fresh)),
-		ok("Deploy", DEPLOYED),
-		ok("GetDeploymentContainer", { state: "running" }),
+		ok("InspectDockerContainer", inspectDoc("exited", 7)),
+		ok("GetContainerLog", { stdout: "build output\n", stderr: "warn: deprecated\n" }),
+		{ kind: "absent", type: "InspectDockerContainer", error: "No such container: rb-once" },
 	]);
 	const f = fixture(stub.url);
+	const options = { timeoutMs: 60_000, signal: new AbortController().signal };
 	try {
-		await ensureContainer(f.host, matched, "ensure");
-		await ensureContainer(f.host, fresh, "ensure");
-		expect(stub.leftover()).toEqual([]);
-		expect(stub.exchanges.map((exchange) => exchange.type)).not.toContain("GetUpdate");
-		expect(pollingViolations(stub.exchanges, { states: 3, inspects: 0 })).toEqual([]);
-	} finally {
-		stub.stop();
-	}
-});
-
-test("runOnce polls the deployment state, inspects once for the exit code, and reads no log once the container is gone", async () => {
-	const spec: ContainerSpec = { name: "rb-light-once", image: "img:test", workdir: null, mounts: [], env: {} };
-	const prologue = [
-		ok("GetServer", SERVER),
-		ok("ListFullDeployments", []),
-		ok("CreateDeployment", deploymentDoc(spec)),
-		ok("Deploy", DEPLOYED),
-	];
-	const log = ok("GetContainerLog", { stdout: "build output\n", stderr: "warn: deprecated\n" });
-	const stub = serveScript([
-		...prologue,
-		ok("GetDeploymentContainer", { state: "exited" }),
-		ok("InspectDockerContainer", inspectDoc(false, "exited", 7)),
-		log,
-		...prologue,
-		ok("GetDeploymentContainer", { state: "unknown" }),
-		ok("InspectDockerContainer", inspectDoc(false, "dead", 9)),
-		log,
-		...prologue,
-		ok("GetDeploymentContainer", { state: "not_deployed" }),
-	]);
-	const f = fixture(stub.url);
-	const command = { entrypoint: "echo", argv: ["hi"] };
-	try {
-		expect(await runOnce(f.host, spec, command, { timeoutMs: 60_000 })).toEqual({
-			exitCode: 7,
-			output: "build output\n[stderr]\nwarn: deprecated",
-		});
-		expect((await runOnce(f.host, spec, command, { timeoutMs: 60_000 })).exitCode).toBe(9);
-		const gone = await rejection(runOnce(f.host, spec, command, { timeoutMs: 60_000 }));
-		expect(gone.diagnostic).toEqual({ kind: "container-disappeared", name: spec.name });
-		expect(stub.leftover()).toEqual([]);
-		expect(stub.exchanges.filter((exchange) => exchange.type === "GetContainerLog")).toHaveLength(2);
-		expect(pollingViolations(stub.exchanges, { states: 3, inspects: 2 })).toEqual([]);
-	} finally {
-		stub.stop();
-	}
-});
-
-test("the polling budget flags a full container inspect per poll and an oversized state answer", async () => {
-	const heavy = inspectDoc(true, "running", 0);
-	const stub = serveScript([
-		ok("InspectDockerContainer", heavy),
-		ok("InspectDockerContainer", heavy),
-		ok("InspectDockerContainer", heavy),
-		ok("GetDeploymentContainer", heavy),
-	]);
-	try {
-		for (const type of ["InspectDockerContainer", "InspectDockerContainer", "InspectDockerContainer", "GetDeploymentContainer"]) {
-			const response = await fetch(`${stub.url}/read`, { method: "POST", body: JSON.stringify({ type, params: {} }) });
-			await response.text();
-		}
-		const full = stub.exchanges.slice(0, 3);
-		const inspectBytes = full.reduce((total, exchange) => total + exchange.bytes, 0);
-		expect(pollingViolations(full, { states: 3, inspects: 0 })).toEqual([
-			"GetDeploymentContainer: 0 requests for 3 polls",
-			"InspectDockerContainer: 3 requests, at most 0 allowed",
-			`polling read ${inspectBytes} B, over the ${3 * STATE_POLL_BYTES} B budget`,
-		]);
-		const oversized = stub.exchanges.slice(3);
-		expect(pollingViolations(oversized, { states: 1, inspects: 0 })).toEqual([
-			`polling read ${oversized[0]!.bytes} B, over the ${STATE_POLL_BYTES} B budget`,
-		]);
+		const endpoint = await loadEndpoint(f.host);
+		expect(await waitExited(endpoint, f.host, "rb-once", options)).toBe(7);
+		expect(await containerOutput(endpoint, f.host, "rb-once")).toBe("build output\n[stderr]\nwarn: deprecated");
+		const gone = await rejection(waitExited(endpoint, f.host, "rb-once", options));
+		expect(gone.diagnostic).toEqual({ kind: "container-disappeared", name: "rb-once" });
+		expect(stub.types).toHaveLength(3);
 	} finally {
 		stub.stop();
 	}

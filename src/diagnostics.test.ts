@@ -53,7 +53,6 @@ test("every diagnostic branch renders in English and Chinese without losing cont
 		{ kind: "komodo-shape", field: "payload", expected: "boolean" },
 		{ kind: "komodo-shape", field: "payload", expected: "number" },
 		{ kind: "komodo-shape", field: "payload", expected: "array" },
-		{ kind: "komodo-variant", variant: "image" },
 		{ kind: "komodo-variant", variant: "update" },
 		{ kind: "komodo-network", operation: "ListServers", host: "https://example.invalid" },
 		{ kind: "komodo-http", operation: "ListServers", status: 401 },
@@ -81,7 +80,9 @@ test("every diagnostic branch renders in English and Chinese without losing cont
 		{ kind: "ignore-pattern", path: "/tmp/.gitignore", reason: "escape" },
 		{ kind: "ignore-pattern", path: "/tmp/.gitignore", reason: "class" },
 		{ kind: "ignore-pattern", path: "/tmp/.gitignore", reason: "unclosed" },
-		{ kind: "mutagen-duplicate", label: "rb-env=test", ids: ["one", "two"] },
+		{ kind: "image-missing", image: "rb-project-test:1" },
+		{ kind: "image-missing", image: null },
+		{ kind: "bootstrap-failed", code: 7, output: "external" },
 		{ kind: "mutagen-missing", id: "test" },
 		{ kind: "move-timeout" },
 	];
