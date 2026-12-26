@@ -1,7 +1,7 @@
 {
 	"name": "omp-remote-build",
 	"version": "0.4.1",
-	"description": "omp plugin: per-worktree Mutagen replica to a remote Docker host with a Komodo-managed build/test container and container PTY tools.",
+	"description": "omp plugin: per-worktree Mutagen replica to a remote Docker host with a Komodo-managed build/test container and container terminals for the main agent.",
 	"keywords": [
 		"omp",
 		"oh-my-pi",
@@ -42,11 +42,6 @@
 		"@oh-my-pi/pi-tui": "*",
 		"@oh-my-pi/pi-utils": "*",
 		"omp-actual-terminal": "*"
-	},
-	"peerDependenciesMeta": {
-		"omp-actual-terminal": {
-			"optional": true
-		}
 	},
 	"scripts": {
 		"typecheck": "tsc --noEmit",

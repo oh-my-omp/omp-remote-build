@@ -3,10 +3,13 @@ import type { AgentToolResult, ExtensionTheme, ToolRenderResultOptions } from "@
 import { type JSX, type JSXNode, jsx, nativeRendering, type UiKind, type UiProps } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { shellToolHooks } from "omp-actual-terminal/src/omp-presentation.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { parseReportDetails, type Report, type ReportField, type ReportKey } from "./report.ts";
 
-export type ToolName = "container_exec" | "container_write_stdin" | "remote_env_init" | "remote_env_build_image";
+type ReportToolName = "remote_env_init" | "remote_env_build_image";
+
+export type ToolName = "container_exec" | ReportToolName;
 
 type Outcome = "running" | "success" | "error";
 
@@ -20,8 +23,6 @@ export function toolLabel(name: ToolName): string {
 	switch (name) {
 		case "container_exec":
 			return tr("Container exec", "容器执行");
-		case "container_write_stdin":
-			return tr("Container stdin", "容器标准输入");
 		case "remote_env_init":
 			return tr("Remote env init", "远程环境初始化");
 		case "remote_env_build_image":
@@ -43,34 +44,16 @@ function oneLine(text: string): string {
 
 const execArgsSchema = z.object({ input: z.string().optional() });
 
-const writeArgsSchema = z.object({
-	session_id: z.number().optional(),
-	text: z.string().optional(),
-	special_key: z.string().optional(),
-	enter: z.boolean().optional(),
-	raw_base64: z.string().optional(),
-});
-
 const initArgsSchema = z.object({ rebuild: z.string().optional() });
 
 const buildArgsSchema = z.object({ bootstrap: z.string().optional(), no_bootstrap: z.boolean().optional() });
 
-function execSummary(args: unknown): readonly string[] {
-	const parsed = execArgsSchema.safeParse(args);
-	return parsed.success && parsed.data.input !== undefined ? [parsed.data.input] : [];
-}
-
-function writeSummary(args: unknown): readonly string[] {
-	const parsed = writeArgsSchema.safeParse(args);
-	if (!parsed.success) return [];
-	const view = parsed.data;
-	const parts: string[] = [];
-	if (view.session_id !== undefined) parts.push(tr(`session ${view.session_id}`, `会话 ${view.session_id}`));
-	if (view.text !== undefined) parts.push(view.text);
-	if (view.special_key !== undefined) parts.push(view.special_key);
-	if (view.enter === true) parts.push(tr("enter", "回车"));
-	if (view.raw_base64 !== undefined) parts.push(tr("raw bytes", "原始字节"));
-	return parts;
+export function execHooks() {
+	return shellToolHooks({ label: () => toolLabel("container_exec"), headline: "command" }, (args) => {
+		const parsed = execArgsSchema.safeParse(args);
+		const input = parsed.success ? parsed.data.input?.trim() : undefined;
+		return { command: input ? input : tr("# interactive shell", "# 交互式 shell") };
+	});
 }
 
 function initSummary(args: unknown): readonly string[] {
@@ -85,13 +68,9 @@ function buildSummary(args: unknown): readonly string[] {
 	return parsed.data.no_bootstrap === true ? [tr("no bootstrap", "无 bootstrap")] : [];
 }
 
-function argsSummary(name: ToolName, args: unknown): string {
+function argsSummary(name: ReportToolName, args: unknown): string {
 	const parts = (() => {
 		switch (name) {
-			case "container_exec":
-				return execSummary(args);
-			case "container_write_stdin":
-				return writeSummary(args);
 			case "remote_env_init":
 				return initSummary(args);
 			case "remote_env_build_image":
@@ -115,7 +94,7 @@ function glyph(outcome: Outcome, theme: ExtensionTheme): JSXNode {
 	}
 }
 
-function headRow(name: ToolName, args: unknown, outcome: Outcome, theme: ExtensionTheme): JSXNode {
+function headRow(name: ReportToolName, args: unknown, outcome: Outcome, theme: ExtensionTheme): JSXNode {
 	const children: JSXNode[] = [
 		glyph(outcome, theme),
 		element("text", { spans: [{ t: toolLabel(name), s: "toolTitle strong" }], wrap: "none" }),
@@ -123,51 +102,6 @@ function headRow(name: ToolName, args: unknown, outcome: Outcome, theme: Extensi
 	const summary = argsSummary(name, args);
 	if (summary.length > 0) children.push(element("text", { spans: [{ t: summary, s: "muted" }], wrap: "none", truncate: "end" }));
 	return element("row", { gap: "xs", children });
-}
-
-const sessionViewSchema = z.object({
-	session_id: z.number(),
-	output: z.string(),
-	log_path: z.string(),
-	failure_message: z.string().nullable(),
-	transport: z.union([
-		z.object({ status: z.literal("running") }),
-		z.object({ status: z.literal("exited"), km_exit_code: z.number().nullable(), signal: z.string().nullable() }),
-	]),
-});
-
-export type SessionView = z.infer<typeof sessionViewSchema>;
-
-function transportText(view: SessionView): string {
-	switch (view.transport.status) {
-		case "running":
-			return tr("running", "运行中");
-		case "exited":
-			return view.transport.signal === null
-				? tr(`exited (km ${view.transport.km_exit_code ?? "?"})`, `已退出（km ${view.transport.km_exit_code ?? "?"}）`)
-				: tr(`exited (${view.transport.signal})`, `已退出（${view.transport.signal}）`);
-	}
-}
-
-function sessionBody(view: SessionView, options: ToolRenderResultOptions): JSXNode {
-	const children: JSXNode[] = [];
-	if (view.output.length > 0) {
-		children.push(
-			element("ansi", {
-				text: view.output,
-				follow: options.isPartial,
-				preview: options.expanded ? undefined : { lines: COLLAPSED_LINES },
-			}),
-		);
-	}
-	const items: KvItem[] = [
-		{ k: tr("session", "会话"), v: String(view.session_id) },
-		{ k: tr("log", "日志"), v: clean(view.log_path) },
-		{ k: tr("transport", "传输"), v: transportText(view) },
-	];
-	if (view.failure_message !== null) items.push({ k: tr("failure", "失败"), v: [{ t: clean(view.failure_message), s: "error" }] });
-	children.push(element("kv", { items }));
-	return element("col", { gap: "xs", children });
 }
 
 function fieldLabel(key: ReportKey): string {
@@ -286,7 +220,7 @@ interface RenderHooks {
 	): JSXNode | undefined;
 }
 
-function hooks(name: ToolName, bodyOf: BodyOf): RenderHooks {
+function hooks(name: ReportToolName, bodyOf: BodyOf): RenderHooks {
 	return {
 		mergeCallAndResult: true,
 		renderCall(args, _options, theme) {
@@ -308,14 +242,7 @@ function hooks(name: ToolName, bodyOf: BodyOf): RenderHooks {
 	};
 }
 
-export function sessionHooks(name: "container_exec" | "container_write_stdin"): RenderHooks {
-	return hooks(name, (details, options) => {
-		const parsed = sessionViewSchema.safeParse(details);
-		return parsed.success ? sessionBody(parsed.data, options) : undefined;
-	});
-}
-
-export function reportHooks(name: "remote_env_init" | "remote_env_build_image"): RenderHooks {
+export function reportHooks(name: ReportToolName): RenderHooks {
 	return hooks(name, (details, options) => {
 		const parsed = parseReportDetails(details);
 		return parsed === undefined ? undefined : reportBody(parsed.fields, options);

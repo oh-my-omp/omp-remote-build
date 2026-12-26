@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import type { ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { provideOpener } from "omp-actual-terminal/src/terminal-opener.ts";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import { registerContainerTools } from "./container-tools.ts";
@@ -33,6 +34,7 @@ function collectTools(): Map<string, RegisteredTool> {
 function fakeContext(agentName: string): ExtensionContext {
 	return stubExtensionContext({
 		cwd: "/tmp/worktree",
+		sessionManager: SessionManager.inMemory("/tmp"),
 		agent: { name: agentName, id: "a1", kind: "main", depth: 0 },
 		ui: createNoOpUIContext(() => false),
 	});
@@ -42,43 +44,22 @@ async function callTool(tool: RegisteredTool, args: unknown, ctx: ExtensionConte
 	return await tool.execute("tc-1", args, undefined, undefined, ctx);
 }
 
-beforeEach(() => {
-	InternalUrlRouter.resetForTests();
-});
-
-afterEach(() => {
-	InternalUrlRouter.resetForTests();
-});
-
-test("container_write_stdin takes raw_base64 or text, enter and special_key, never both", async () => {
-	const writeTool = collectTools().get("container_write_stdin")!;
+test("container_exec names the missing omp-actual-terminal plugin before it prepares anything", async () => {
+	const execTool = collectTools().get("container_exec")!;
 	const ctx = fakeContext("main");
-
-	for (const args of [
-		{ session_id: 1, raw_base64: "YQ==" },
-		{ session_id: 1, text: "ls", enter: true },
-		{ session_id: 1, special_key: "ctrl-c" },
-	]) {
-		await expect(callTool(writeTool, args, ctx)).rejects.toThrow(ENSURE_ENV_SENTINEL);
-	}
-	for (const args of [
-		{ session_id: 1, raw_base64: "YQ==", text: "ls" },
-		{ session_id: 1, raw_base64: "YQ==", enter: true },
-		{ session_id: 1, raw_base64: "YQ==", special_key: "ctrl-c" },
-	]) {
-		await expect(callTool(writeTool, args, ctx)).rejects.toThrow(/cannot be combined/);
+	await expect(callTool(execTool, {}, ctx)).rejects.toThrow(
+		"container_exec needs the omp-actual-terminal plugin, which is not loaded for this agent.",
+	);
+	const withdraw = provideOpener(ctx.agent.id, () => ({ open: () => Promise.reject(new Error("not reached")) }));
+	try {
+		await expect(callTool(execTool, {}, ctx)).rejects.toThrow(ENSURE_ENV_SENTINEL);
+	} finally {
+		withdraw();
 	}
 });
 
-test("container_write_stdin.text and container_exec.input keep whitespace-only input verbatim", async () => {
-	const tools = collectTools();
-	const writeTool = tools.get("container_write_stdin")!;
-	const execTool = tools.get("container_exec")!;
-	const ctx = fakeContext("main");
-
-	for (const text of [" ", "\n"]) {
-		await expect(callTool(writeTool, { session_id: 1, raw_base64: "YQ==", text }, ctx)).rejects.toThrow(/cannot be combined/);
-	}
+test("container_exec.input keeps whitespace-only input verbatim", () => {
+	const execTool = collectTools().get("container_exec")!;
 
 	let seen: unknown;
 	const execProbe = omompTool({

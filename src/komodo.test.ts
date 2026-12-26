@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RemoteBuildError } from "./diagnostics.ts";
-import { containerRunning, ensureContainer, execTransport, komodoReachable, runOnce } from "./komodo.ts";
+import { containerRunning, ensureContainer, komodoReachable, runOnce } from "./komodo.ts";
 import type { ContainerSpec, HostConfig } from "./types.ts";
 
 const BAO_PATH = "kv/test/creds";
@@ -60,7 +60,7 @@ function fixture(origin: string): Fixture {
 			ssh: "stub-host",
 			remoteRoot: "/srv/remote-build",
 			komodo: { endpoint: ENDPOINT, server: "stub-server", endpointsDir },
-			bin: { km: "km", mutagen: "mutagen", baoExec },
+			bin: { mutagen: "mutagen", baoExec },
 		},
 		endpointPath,
 		writeEndpoint,
@@ -237,7 +237,7 @@ function expectNoSecretValues(error: RemoteBuildError): void {
 	expect(rendered).not.toContain("S-test");
 }
 
-test("komodoReachable authenticates with OpenBao values and execTransport builds the km argv", async () => {
+test("komodoReachable authenticates with OpenBao values", async () => {
 	const stub = serve();
 	const f = fixture(stub.url);
 	try {
@@ -251,61 +251,20 @@ test("komodoReachable authenticates with OpenBao values and execTransport builds
 		expect(seen.params).toEqual({});
 		expect(seen.key).toBe("K-test");
 		expect(seen.secret).toBe("S-test");
-
-		const transport = await execTransport(f.host, "rb-test", "bash");
-		expect(transport.argv).toEqual(["km", "exec", "--server", "stub-server", "rb-test", "bash"]);
-		expect(transport.argv).not.toContain("-c");
-		expect(transport.argv).not.toContain("-p");
-		expect(transport.env).toEqual({
-			KOMODO_CLI_HOST: stub.url,
-			KOMODO_CLI_KEY: "K-test",
-			KOMODO_CLI_SECRET: "S-test",
-		});
-		expect(stub.seen).toHaveLength(1);
 	} finally {
 		stub.stop();
 	}
 });
 
-test("the first container exec after a redeploy replaces the km terminal, later ones reuse it", async () => {
-	const spec: ContainerSpec = { name: "rb-recreated", image: "img:test", workdir: null, mounts: [], env: {} };
-	const stub = serveDeployment(spec);
-	const f = fixture(stub.url);
-	try {
-		await ensureContainer(f.host, spec, "redeploy");
-		expect(stub.types).toContain("Deploy");
-
-		expect((await execTransport(f.host, "rb-untouched", "bash")).argv).toEqual([
-			"km",
-			"exec",
-			"--server",
-			"stub-server",
-			"rb-untouched",
-			"bash",
-		]);
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual([
-			"km",
-			"exec",
-			"--server",
-			"stub-server",
-			"--recreate",
-			spec.name,
-			"bash",
-		]);
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
-	} finally {
-		stub.stop();
-	}
-});
-
-test("ensure on a running unchanged container keeps the existing km terminal", async () => {
+test("on a running unchanged container ensure leaves it alone and redeploy deploys it again", async () => {
 	const spec: ContainerSpec = { name: "rb-kept", image: "img:test", workdir: null, mounts: [], env: {} };
 	const stub = serveDeployment(spec);
 	const f = fixture(stub.url);
 	try {
 		await ensureContainer(f.host, spec, "ensure");
 		expect(stub.types).not.toContain("Deploy");
-		expect((await execTransport(f.host, spec.name, "bash")).argv).toEqual(["km", "exec", "--server", "stub-server", spec.name, "bash"]);
+		await ensureContainer(f.host, spec, "redeploy");
+		expect(stub.types).toContain("Deploy");
 	} finally {
 		stub.stop();
 	}
@@ -444,13 +403,6 @@ test("every Komodo operation reloads the OpenBao fields", async () => {
 		await komodoReachable(f.host);
 		f.writeValue("key", "K-rotated");
 		f.writeValue("secret", "S-rotated");
-
-		const transport = await execTransport(f.host, "rb-test", "bash");
-		expect(transport.env).toEqual({
-			KOMODO_CLI_HOST: stub.url,
-			KOMODO_CLI_KEY: "K-rotated",
-			KOMODO_CLI_SECRET: "S-rotated",
-		});
 
 		await komodoReachable(f.host);
 		expect(stub.seen.map((entry) => [entry.key, entry.secret])).toEqual([

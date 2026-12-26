@@ -12,56 +12,37 @@ interface ToolDoc {
 
 const TOPIC_INDEX_HEADER = "Topics — read the one a call needs before making it:";
 
-const exitCodes: ToolTopic = {
-	when: "before relying on a command's exit status",
-	body: [
-		"# Exit codes",
-		"",
-		"A container PTY runs through the local `km` client, and km always exits 0: the transport's exit code belongs to the local client only, never to the command you ran.",
-		"",
-		"Read a command's exit code from the container shell output instead, e.g. run `echo $?` right after the command.",
-	].join("\n"),
-};
-
 const TOOL_DOCS = {
 	container_exec: {
-		body: "Open an interactive shell PTY in this worktree's remote-build container to run project commands.",
+		body: "Open a shell terminal in this worktree's remote-build container to run project commands.",
 		topics: {
 			sessions: {
 				when: "before continuing, listing or ending container sessions",
 				body: [
 					"# Container sessions",
 					"",
-					"Each `container_exec` call opens a new PTY in the container's shell and returns its session ID; a session belongs to the current worktree's environment.",
+					"Every `container_exec` call starts a shell of its own in the container, with its own directory, variables, input and screen, as a terminal of omp-actual-terminal, and returns its `job_id` and `terminal_url`. Operate it by that `job_id` with the same tools as a terminal that `bash` opened with `pty: true`:",
 					"",
-					"- Continue a session with `container_write_stdin`, or send one line with `write cterm://<id>` (Enter is appended unless the text ends in CR or LF).",
-					"- `read cterm://` lists this environment's container sessions, including ended ones whose final output was not read yet.",
-					"- `write cterm://<id>/kill` ends a session and returns its final screen.",
-					"- `remote_env_init` and `remote_env_build_image` recreate the container, which ends every open session.",
+					"- `terminal_steps` types lines, presses keys and waits; syntax: `help://terminal_steps/operations`.",
+					"- `monitor` wakes you when matching output appears or the session ends; see `help://monitor/subscription`.",
+					"- `set_on_exit` arms or disarms a wake for the end of the session.",
+					"- `list_sessions` lists your open terminals, container sessions and local ones together.",
+					"- `kill_session` ends the session.",
+					"- `read term://<job_id>` shows its history and screen, also after it closed; every agent of the conversation can read it, only you can operate it.",
+					"",
+					"Container sessions and local terminals share one limit of 64 open terminals.",
+					"",
+					"A session closes when its shell ends (e.g. you type `exit`), when it is killed, and when the conversation ends, is switched or is branched. Everything started in it then ends in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. `remote_env_init` recreates the container, which also ends every open session.",
+					"",
+					"When the network to the build host drops, programs keep running in the container until the host's TCP connection times out, which can take hours.",
+					"",
+					"The session's `exit_code` is the container shell's; 255 also means that the ssh connection failed. For one command's exit code, run `echo $?` right after it.",
 				].join("\n"),
 			},
-			"exit-codes": exitCodes,
-		},
-	},
-	container_write_stdin: {
-		body: "Send input to a container PTY opened by container_exec, or poll its output.",
-		topics: {
-			input: {
-				when: "before combining input kinds or polling a session",
-				body: [
-					"# Input and polling",
-					"",
-					"- `text`, `special_key` and `enter` combine in one call and are written in that order.",
-					"- `raw_base64` sends raw bytes on its own and cannot be combined with the other input kinds.",
-					"- Omit every input to poll: the call only collects the screen within the attachment window.",
-					"- One line of input can also be sent with `write cterm://<id>`.",
-				].join("\n"),
-			},
-			"exit-codes": exitCodes,
 		},
 	},
 	remote_env_init: {
-		body: "Prepare this worktree's build container; call before container_exec and after dependency changes.",
+		body: "Prepare this worktree's build container; call before using it and after dependency changes.",
 		topics: {
 			lifecycle: {
 				when: "before the first call, or to know what a call replaces and returns",
@@ -70,7 +51,7 @@ const TOOL_DOCS = {
 					"",
 					`1. Resolves the project image: the \`image\` configured in \`${CONFIG_PATH}\`, its \`dockerfile\`, or a detected \`.devcontainer/Dockerfile\` or \`Dockerfile\`; when none resolves, the preparer subagent writes \`${GENERATED_DOCKERFILE}\` first.`,
 					"2. Builds the image only when its tag is missing: the tag is keyed by the Dockerfile's content, so an unchanged Dockerfile reuses the cached image.",
-					"3. Recreates the container from the image, which ends every open container session.",
+					"3. Recreates the container from the image, which ends every open container session and every command running in it.",
 					"4. Runs the project's bootstrap command and returns a `key: value` report.",
 				].join("\n"),
 			},
@@ -99,7 +80,7 @@ const TOOL_DOCS = {
 					"Only the `remote-env-preparer` subagent can call this tool; every other agent calls `remote_env_init`.",
 					"",
 					"1. Each call builds the Dockerfile from an empty build context into a content-keyed `rb-project-<project-id>:<hash>` image.",
-					"2. It recreates this worktree's container from that image, ending open container sessions, and runs the bootstrap command when one is given.",
+					"2. It recreates this worktree's container from that image, ending every open container session and every command running in it, and runs the bootstrap command when one is given.",
 					"3. It keeps that Dockerfile and bootstrap as the latest candidate.",
 					"",
 					`The latest candidate is published to \`${GENERATED_DOCKERFILE}\` and \`${CONFIG_PATH}\` only when your final report has \`result: success\`; report that only after the project builds and its tests pass in the container.`,

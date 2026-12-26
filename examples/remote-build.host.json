@@ -7,7 +7,6 @@
     "endpointsDir": "~/.config/komodo/endpoints"
   },
   "bin": {
-    "km": "km",
     "mutagen": "mutagen",
     "baoExec": "bao-exec"
   }
