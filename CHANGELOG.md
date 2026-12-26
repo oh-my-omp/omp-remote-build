@@ -35,6 +35,12 @@
 - When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 
+## [0.4.1] - 2026-12-26
+
+### Changed
+
+- Updated the shared copies of `context-delta.ts`, `internal-url.ts`, `tool-entry.ts` to oh-my-omp/shared@b91d813.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
