@@ -12,7 +12,7 @@ import { envIdFor } from "../src/environment.ts";
 import { loadHost } from "../src/host.ts";
 import remoteBuild from "../src/index.ts";
 import type { AgentName, Project } from "../src/types.ts";
-import { type ContainerWorld, MAIN_AGENT, openWorld, subagent, textOf, waitFor } from "./container-world.ts";
+import { alive, type ContainerWorld, gone, MAIN_AGENT, openWorld, subagent, textOf, waitFor } from "./container-world.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type Execute = (id: string, params: unknown, signal: undefined, update: undefined, ctx: ExtensionContext) => Promise<unknown>;
@@ -292,12 +292,24 @@ test("agents that create the sync session at once share one, and several session
 
 test("a container started right after an abandoned deploy survives the abandoned one's clean-up", async () => {
 	const kid = await startAgent(await newWorktree(), subagent("Kid"));
-	world.dropNextDeploy();
+	world.dropNextDeploy("lost");
 	await expect(kid.use()).rejects.toThrow("Komodo Deploy failed");
 	await kid.use();
 	await Bun.sleep(1_500);
 	expect(await world.containers()).toEqual([kid.told]);
 	expect((await world.created()).filter((name) => name === kid.told)).toHaveLength(1);
+});
+
+test("a container that appears after its deploy was given up is removed", async () => {
+	const kid = await startAgent(await newWorktree(), subagent("Kid"));
+	const held = world.holdCreation();
+	world.dropNextDeploy("late");
+	await expect(kid.use()).rejects.toThrow("Komodo Deploy failed");
+	await Bun.sleep(300);
+	held.release();
+	expect(await waitFor(async () => (await world.created()).includes(kid.told), 5_000)).toBe(true);
+	expect(await waitFor(async () => (await world.containers()).length === 0, 5_000)).toBe(true);
+	expect(await world.records()).toEqual([]);
 });
 
 test("two remote_env_init calls of one agent run one after the other", async () => {
@@ -313,14 +325,22 @@ test("two remote_env_init calls of one agent run one after the other", async () 
 test("an end while a call is between two steps settles, and the call starts nothing more", async () => {
 	const project = await projectIn(await newWorktree());
 	const own = createAgentEnvironments({ name: "between-0" as AgentName, image: "project", ownWorktree: undefined });
+	const started = Promise.withResolvers<void>();
 	const between = Promise.withResolvers<void>();
 	const call = own.during(undefined, async (signal) => {
+		started.resolve();
 		await between.promise;
 		return own.synced(project, signal);
 	});
 	const queued = own.during(undefined, async () => "ran");
 	const outcomes = Promise.allSettled([call, queued]);
-	const ended = own.end();
+	await started.promise;
+	let settled = false;
+	const ended = own.end().then(() => {
+		settled = true;
+	});
+	await Bun.sleep(50);
+	expect(settled).toBe(false);
 	between.resolve();
 	await ended;
 	expect((await outcomes).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
@@ -393,6 +413,22 @@ test("SIGKILL of the process that holds a container and an isolated sync leaves 
 	expect(await world.containers()).toHaveLength(1);
 	child.kill("SIGKILL");
 	await nothingButTheRecordStays(worktree);
+}, 30_000);
+
+test("SIGKILL while an isolated sync session is being created leaves no session", async () => {
+	const worktree = await newWorktree();
+	const held = await world.holdSyncCreation();
+	const child = await holder(worktree);
+	const creator = await held.creator;
+	child.kill("SIGKILL");
+	await child.exited;
+	await Bun.sleep(300);
+	expect(alive(creator)).toBe(true);
+	await held.release();
+	expect(await gone(creator)).toBe(true);
+	const id = envIdFor(worktree);
+	expect(await waitFor(async () => !(await world.syncs()).some((name) => name.startsWith(id)), 5_000)).toBe(true);
+	expect(await world.records()).toEqual([]);
 }, 30_000);
 
 test("SIGKILL after the deploy was requested and before the container exists leaves no container", async () => {

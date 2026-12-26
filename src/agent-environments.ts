@@ -73,9 +73,9 @@ export function createAgentEnvironments(profile: AgentProfile): AgentEnvironment
 		signal.throwIfAborted();
 		if (profile.ownWorktree !== undefined && isInside(project.root, profile.ownWorktree)) {
 			const id = envIdFor(project.root);
-			slot.hold ??= holdSync(host, id, remoteNamesFor(id));
+			slot.hold ??= await holdSync(host, id, remoteNamesFor(id));
 		}
-		const env = await syncWorktree(host, project, profile.name);
+		const env = await syncWorktree(host, project, profile.name, slot.hold?.writer);
 		slot.env = env;
 		return env;
 	};

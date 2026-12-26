@@ -92,13 +92,13 @@ export function runBootstrap(env: PreparedEnv, image: string, command: string, s
 	);
 }
 
-export async function syncWorktree(host: HostConfig, { root, config }: Project, agent: AgentName): Promise<PreparedEnv> {
+export async function syncWorktree(host: HostConfig, { root, config }: Project, agent: AgentName, holding?: number): Promise<PreparedEnv> {
 	const id = envIdFor(root);
 	const remotePath = `${host.remoteRoot}/${id}`;
-	await ensureSession(host, id, root, remotePath, () => deriveIgnoreRules(root, config));
+	await ensureSession(host, id, root, remotePath, () => deriveIgnoreRules(root, config), holding);
 	await flush(host, id);
 	for (const [target, source] of Object.entries(config.containerFiles)) {
-		await writeRemoteFile(host, `${remotePath}/${target}`, { kind: "file", path: join(root, source) });
+		await writeRemoteFile(host, `${remotePath}/${target}`, { kind: "file", path: join(root, source) }, holding);
 	}
 	return { id, agent, root, remotePath, container: containerNameFor(id, agent), config, host };
 }

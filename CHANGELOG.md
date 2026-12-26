@@ -33,7 +33,7 @@
 - A preparation that failed is tried again at the next use instead of blocking the worktree until restart
 - Other tools are no longer blocked while an environment is being prepared or after it failed; only commands for the agent's own container wait
 - `remote_env_init` recreates only the calling agent's container, and the preparer works in a container of its own
-- The bootstrap command runs once per copy of the worktree and image: another agent's container does not repeat it
+- After the bootstrap command succeeded for a copy of the worktree and an image, the container of an agent that starts later does not repeat it. Agents that start at the same time before that each run it, and every `remote_env_init` runs it again
 - `.omp/remote-build.json` is read again at every preparation
 - A subagent with an isolated worktree removes its sync session and remote copy when it ends
 - What can stay behind: after omp crashes, the Komodo record (delete it in Komodo); when omp quits during a deploy, possibly the record; after a dropped network, the container until the build host notices; a subagent that ends its turn without handing in a result gets a new container when it goes on

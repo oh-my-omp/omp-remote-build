@@ -1,6 +1,6 @@
 import { spyOn } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +56,8 @@ export interface ContainerWorld {
 	syncs(): Promise<string[]>;
 	created(): Promise<string[]>;
 	syncCreations(): Promise<number>;
-	dropNextDeploy(): void;
+	dropNextDeploy(fate: "lost" | "late"): void;
+	holdSyncCreation(): Promise<{ readonly creator: Promise<number>; release(): Promise<void> }>;
 	readonly images: Set<string>;
 	dispose(): Promise<void>;
 }
@@ -107,7 +108,7 @@ export async function openWorld(): Promise<ContainerWorld> {
 	const images = new Set([BASE_IMAGE]);
 	let gate: Gate | undefined;
 	let created: Gate | undefined;
-	let dropping = false;
+	let dropping: "lost" | "late" | undefined;
 	const loopback = await startLoopbackHost(
 		{ backend: "tui", cwd, homeDir: root, agentDir, providerBaseUrl: "", observeUrl: "", env: hostEnv() },
 		{
@@ -117,7 +118,7 @@ export async function openWorld(): Promise<ContainerWorld> {
 			images,
 			dropDeploy: () => {
 				const drop = dropping;
-				dropping = false;
+				dropping = undefined;
 				return drop;
 			},
 			creating: async () => {
@@ -130,6 +131,8 @@ export async function openWorld(): Promise<ContainerWorld> {
 			},
 		},
 	);
+	const creations = path.join(root, "loopback-mutagen/creations");
+	await Promise.all([creations, path.join(root, "loopback-created")].map((file) => writeFile(file, "")));
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
 	const restoreShell = await useUncachedShell(root, loopback.env?.PATH);
@@ -176,8 +179,23 @@ export async function openWorld(): Promise<ContainerWorld> {
 		syncs: async () => (await names("loopback-mutagen")).filter((name) => name.endsWith(".from")),
 		created: () => lines("loopback-created"),
 		syncCreations: async () => (await lines("loopback-mutagen/creations")).length,
-		dropNextDeploy: () => {
-			dropping = true;
+		dropNextDeploy: (fate) => {
+			dropping = fate;
+		},
+		holdSyncCreation: async () => {
+			const held = path.join(root, "loopback-mutagen/held");
+			const pids = async (): Promise<number[]> => (await readFile(creations, "utf8")).split("\n").filter(Boolean).map(Number);
+			const before = (await pids()).length;
+			await writeFile(held, "");
+			return {
+				creator: (async () => {
+					await waitFor(async () => (await pids()).length > before, 10_000);
+					const pid = (await pids())[before];
+					if (pid === undefined) throw new Error("no sync session was being created");
+					return pid;
+				})(),
+				release: () => rm(held),
+			};
 		},
 		images,
 		holdCreation: () => {

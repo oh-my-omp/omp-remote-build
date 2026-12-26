@@ -35,7 +35,7 @@ export type LoopbackTiming = {
 	readonly containerState?: () => Promise<void>;
 	readonly creating?: () => Promise<void>;
 	readonly images?: Set<string>;
-	readonly dropDeploy?: () => boolean;
+	readonly dropDeploy?: () => "lost" | "late" | undefined;
 };
 
 const RequestSchema = z.object({ type: z.string(), params: z.record(z.string(), z.unknown()) });
@@ -169,7 +169,9 @@ function startKomodo(
 					const key = DeploymentParams.parse(params).deployment;
 					const deployment = find(key);
 					if (deployment === undefined) return absent(key);
-					if (timing.dropDeploy?.() === true) return new Response("bad gateway", { status: 502 });
+					const dropped = timing.dropDeploy?.();
+					if (dropped === "late") void create(deployment);
+					if (dropped !== undefined) return new Response("bad gateway", { status: 502 });
 					const id = objectId(serial++);
 					if (timing.deployMs > 0) {
 						updates.set(id, { id, deployment, doneAt: Date.now() + timing.deployMs, success: !timing.failDeploy });
@@ -341,7 +343,7 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 		'case "$2" in',
 		"list) each show ;;",
 		`create) echo "$$" >> "$sessions/creations"; for arg; do case "$arg" in --label=rb-env=*) id=\${arg#--label=rb-env=} ;; esac; from=$to; to=$arg; done`,
-		`ln -s "$from" "$sessions/$id.$$.from"; ln -s "\${to#*:}" "$sessions/$id.$$.to" ;;`,
+		`while [ -e "$sessions/held" ]; do sleep 0.02; done; ln -s "$from" "$sessions/$id.$$.from"; ln -s "\${to#*:}" "$sessions/$id.$$.to" ;;`,
 		`flush) sleep ${flushSeconds}; until mkdir "$sessions/flushing" 2>/dev/null; do sleep 0.02; done; each copy; code=$?; rmdir "$sessions/flushing"; exit $code ;;`,
 		'terminate) case "$3" in --*) each drop ;; *) shift 2; for name; do drop "$sessions/$name"; done ;; esac ;;',
 		"*) exit 2 ;;",

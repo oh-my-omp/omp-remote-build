@@ -1,3 +1,7 @@
+import { closeSync, constants, openSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { RemoteBuildError } from "./diagnostics.ts";
 import { shQuote } from "./remote-files.ts";
 import { run, runResult } from "./run.ts";
@@ -25,6 +29,7 @@ export function ensureSession(
 	root: string,
 	remotePath: string,
 	ignores: () => Promise<MutagenIgnoreRules>,
+	holding?: number,
 ): Promise<void> {
 	const running = creating.get(id);
 	if (running !== undefined) return running;
@@ -39,7 +44,7 @@ export function ensureSession(
 				root,
 				`${host.ssh}:${remotePath}`,
 			],
-			{ stdout: "ignore" },
+			{ stdout: "ignore", holding },
 		);
 		if (!(await onlySession(host, id))) throw new RemoteBuildError({ kind: "mutagen-missing", id });
 	};
@@ -60,23 +65,43 @@ const REMOVE_WHEN_CLOSED = [
 ].join("; ");
 
 export interface SyncHold {
+	readonly writer: number;
 	release(): Promise<void>;
 }
 
-export function holdSync(host: HostConfig, id: EnvId, remoteNames: readonly string[]): SyncHold {
+async function openPipe(): Promise<{ readonly reader: number; readonly writer: number }> {
+	const dir = await mkdtemp(join(tmpdir(), "rb-sync-"));
+	try {
+		const fifo = join(dir, "held");
+		await run(["mkfifo", fifo]);
+		const both = openSync(fifo, constants.O_RDWR);
+		try {
+			return { reader: openSync(fifo, constants.O_RDONLY), writer: openSync(fifo, constants.O_WRONLY) };
+		} finally {
+			closeSync(both);
+		}
+	} finally {
+		await rm(dir, { recursive: true });
+	}
+}
+
+export async function holdSync(host: HostConfig, id: EnvId, remoteNames: readonly string[]): Promise<SyncHold> {
 	const names = remoteNames.map(shQuote).join(" ");
 	const mounted = remoteNames.map((name) => shQuote(`/r/${name}`)).join(" ");
 	const remove = `cd ${shQuote(host.remoteRoot)} && { rm -rf ${names} 2>/dev/null || docker run --rm -q --entrypoint rm -v "$PWD":/r docker:cli -rf ${mounted}; }`;
+	const { reader, writer } = await openPipe();
 	const holder = Bun.spawn(["sh", "-c", REMOVE_WHEN_CLOSED, "sh", host.bin.mutagen, selectorOf(id), host.ssh, remove], {
-		stdin: "pipe",
+		stdin: reader,
 		stdout: "ignore",
 		stderr: "ignore",
 		detached: true,
 	});
 	holder.unref();
+	closeSync(reader);
 	return {
+		writer,
 		release: async () => {
-			await Promise.resolve(holder.stdin.end()).catch(() => {});
+			closeSync(writer);
 			await holder.exited;
 		},
 	};
