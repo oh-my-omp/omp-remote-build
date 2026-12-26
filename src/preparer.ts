@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { tr } from "../omomp-shared/i18n.ts";
-import { CONTAINER_COMMAND_RULES, containerCommand } from "./container-command.ts";
+import { CONTAINER_COMMAND_RULES, containerCommand, containerTarget } from "./container-command.ts";
 import { BASE_IMAGE } from "./project.ts";
 import { field, lineValue, type Report } from "./report.ts";
 import type { PreparedEnv } from "./types.ts";
@@ -57,7 +57,7 @@ Workflow
 1. Read the project: README and contributing docs, manifests and lockfiles, toolchain pins (rust-toolchain, .nvmrc, .python-version, go.mod, .tool-versions), CI workflows, Makefile or justfile. Determine the build, test and run commands.
 2. The container currently runs rb-base-archlinux:latest. Try installs and commands there; nothing there persists once the container is recreated.
 3. Call remote_env_build_image with the complete Dockerfile and either the bootstrap command or \`no_bootstrap: true\`. It builds a candidate image, recreates the container from it under the same name (ending every command that still runs in it), runs the bootstrap command and returns the output. On failure, fix and call it again.
-4. After a successful call, run the project's build in the new container, then its tests or main run command, one bash call each, and read the exit code bash returns. If something is missing, change the Dockerfile or bootstrap and call remote_env_build_image again.
+4. After a successful call, run the project's build in the new container, then its tests or main run command, one bash call each, and read the exit code bash returns. A build that went to the background has no exit code yet: wait for it before you start the tests. If something is missing, change the Dockerfile or bootstrap and call remote_env_build_image again.
 5. You are done only when, in the container created by your last successful remote_env_build_image call, the build and the tests (or the main run command when there are no tests) exit 0; only then report result: success. Any other result publishes nothing. If a command cannot pass for a reason outside the environment (secrets, external services, tests failing in the code itself), stop and report result: partial or failed with the exact reason and its output.
 
 Final answer
@@ -77,12 +77,7 @@ export async function runPreparer(
 	signal: AbortSignal | undefined,
 ): Promise<PreparerReport> {
 	const envNames = Object.keys(env.config.env);
-	const command = containerCommand({
-		ssh: env.host.ssh,
-		container: env.container,
-		shell: env.config.shell,
-		workdir: env.config.workdir,
-	});
+	const command = containerCommand(containerTarget(env));
 	const task = [
 		`Prepare the environment image for the project in worktree ${env.root}.`,
 		`- Container: ${env.container} on the remote build host; working directory ${env.config.workdir}; shell ${env.config.shell}; it currently runs ${BASE_IMAGE}.`,

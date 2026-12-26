@@ -18,7 +18,7 @@ import {
 	waitFor,
 } from "./container-world.ts";
 
-const RECREATING = { details: { command: expect.stringContaining(" --recreate ") } };
+const PROGRAM = `sh -c 'echo "pid $$."; exec sleep 300'`;
 
 let world: ContainerWorld;
 const instances: PluginInstance[] = [];
@@ -28,6 +28,22 @@ async function plugin(options?: PluginOptions): Promise<PluginInstance> {
 	instances.push(started);
 	return started;
 }
+
+async function shows(main: PluginInstance, id: string, text: string): Promise<boolean> {
+	return waitFor(async () => (await main.readUrl(`term://${id}`)).includes(text), 5_000);
+}
+
+async function containerPids(main: PluginInstance, id: string, count: number): Promise<number[]> {
+	let pids: number[] = [];
+	const reported = async (): Promise<boolean> => {
+		pids = [...(await main.readUrl(`term://${id}/screen`)).matchAll(/pid (\d+)\./g)].map((match) => Number(match[1]));
+		return pids.length === count;
+	};
+	if (!(await waitFor(reported, 5_000))) throw new Error(`${pids.length} of ${count} programs reported their pid`);
+	return pids;
+}
+
+const ended = (pids: readonly number[]): Promise<boolean> => waitFor(() => !pids.some(alive), 10_000);
 
 function outcomeOf(call: Promise<unknown>): Promise<string> {
 	return call.then(
@@ -56,9 +72,9 @@ afterEach(async () => {
 });
 
 describe("container_exec", () => {
-	test("opens a terminal of omp-actual-terminal under a random id and says that km always exits 0", async () => {
+	test("opens a terminal of omp-actual-terminal under a random id", async () => {
 		const main = await plugin();
-		const first = await main.open({ input: "echo first-$((40+2))\n" });
+		const first = await main.open({ input: "echo first-$((40+2))\n", yield_time_ms: 2_000 });
 		const second = await main.open();
 		const ids = [idOf(first.result), idOf(second.result)];
 		for (const id of ids) expect(id).toMatch(TERMINAL_ID);
@@ -72,19 +88,67 @@ describe("container_exec", () => {
 			terminal: { cols: 120, rows: 30 },
 		});
 		expect(textOf(first.result)).toContain("first-42");
-		expect(textOf(first.result)).toContain("note: km always exits 0");
-
-		const answered = await main.steps(ids[1]!, "line echo second-$((40+2))");
-		expect(textOf(answered)).toContain("second-42");
-		expect(await main.readUrl(`term://${ids[0]}`)).not.toContain("second-42");
 	});
 
-	test("reports an exit it sees itself, with the note", async () => {
+	test("gives every terminal its own directory, variables, input and screen", async () => {
 		const main = await plugin();
-		const result = await main.exec({ input: "echo bye-$((40+2)); exit\n", yield_time_ms: 10_000 });
-		expect(result.details).toMatchObject({ status: "exited", exit_code: 0 });
+		const first = idOf((await main.open()).result);
+		const second = idOf((await main.open()).result);
+		await main.steps(first, "line cd /; mine=first; echo at-$PWD-$mine.");
+		await main.steps(second, "line echo at-$PWD-$mine.");
+		expect(await shows(main, first, "at-/-first.")).toBe(true);
+		expect(await shows(main, second, "-.")).toBe(true);
+		expect(await main.readUrl(`term://${second}`)).not.toContain("at-/-");
+		expect(await main.readUrl(`term://${first}`)).not.toContain("-.");
+	});
+
+	test("ending one terminal leaves the shell and the program of another running", async () => {
+		const main = await plugin();
+		const first = idOf((await main.open()).result);
+		const second = idOf((await main.open({ input: `echo "pid $$."; ${PROGRAM}\n` })).result);
+		const kept = await containerPids(main, second, 2);
+		expect((await main.steps(first, "line exit\nexit")).details).toMatchObject({ status: "exited" });
+		expect(kept.map(alive)).toEqual([true, true]);
+		await main.steps(second, "key Ctrl+c\nline echo still-$((40+2))");
+		expect(await shows(main, second, "still-42")).toBe(true);
+	});
+
+	test("reports an exit it sees itself with the container shell's exit code", async () => {
+		const main = await plugin();
+		const result = await main.exec({ input: "echo bye-$((40+2)); exit 7\n", yield_time_ms: 10_000 });
+		expect(result.details).toMatchObject({ status: "exited", exit_code: 7 });
 		expect(textOf(result)).toContain("bye-42");
-		expect(textOf(result)).toContain("note: km always exits 0");
+		expect(clientPids()).toEqual([]);
+	});
+
+	test("opens a working shell after a redeploy", async () => {
+		const main = await plugin();
+		await main.open();
+		await world.redeploy();
+		const id = idOf((await main.open({ input: "echo again-$((40+2))\n" })).result);
+		expect(await shows(main, id, "again-42")).toBe(true);
+	});
+
+	test("starts no client when the conversation is switched while the call prepares", async () => {
+		const main = await plugin();
+		const held = world.holdPreparation();
+		const outcome = outcomeOf(main.exec());
+		await held.reached;
+		await main.emit({ type: "session_switch", reason: "new", previousSessionFile: undefined });
+		held.release();
+		expect(await outcome).toContain("no terminal opened");
+		expect(clientPids()).toEqual([]);
+	});
+
+	test("starts no client when the call is cancelled while it prepares", async () => {
+		const main = await plugin();
+		const held = world.holdPreparation();
+		const cancel = new AbortController();
+		const outcome = outcomeOf(main.exec({}, cancel.signal));
+		await held.reached;
+		cancel.abort();
+		held.release();
+		expect(await outcome).toContain("no terminal opened");
 		expect(clientPids()).toEqual([]);
 	});
 
@@ -132,12 +196,13 @@ describe("the terminal tools on a container session", () => {
 		expect(await waitFor(() => main.messages.some((message) => message.includes(id) && message.includes("seen-42")), 5_000)).toBe(true);
 	});
 
-	test("list_sessions and term:// show it while it is open, and kill_session ends its km client", async () => {
+	test("list_sessions and term:// show it while it is open, and kill_session ends its ssh client", async () => {
 		const main = await plugin();
 		const { result, pid } = await main.open({ input: "echo shown-$((40+2))\n" });
 		const id = idOf(result);
+		expect(await shows(main, id, "shown-42")).toBe(true);
 		expect((await main.call("list_sessions", {})).details).toMatchObject({
-			sessions: [{ job_id: id, command: expect.stringContaining("/km exec --server "), pid }],
+			sessions: [{ job_id: id, command: expect.stringMatching(/^ssh ui-e2e-loopback docker exec -it rb-\S+ sh$/), pid }],
 		});
 		expect(await main.readUrl("term://")).toMatch(new RegExp(`term://${id} .*agent=Main \\[open\\]`));
 
@@ -165,10 +230,11 @@ describe("the terminal tools on a container session", () => {
 		expect(await waitFor(async () => (await main.readUrl(`term://${id}`)).includes("addressed-42"), 5_000)).toBe(true);
 	});
 
-	test("writing to its term:// kill address returns after the km client is gone", async () => {
+	test("writing to its term:// kill address returns after the ssh client is gone", async () => {
 		const main = await plugin();
 		const { result, pid } = await main.open({ input: "echo ended-$((40+2))\n" });
 		const id = idOf(result);
+		expect(await shows(main, id, "ended-42")).toBe(true);
 		await main.writeUrl(`term://${id}/kill`, "");
 		expect(alive(pid)).toBe(false);
 		const record = await main.readUrl(`term://${id}`);
@@ -184,7 +250,7 @@ describe("the terminal tools on a container session", () => {
 		await expect(worker.writeUrl(`term://${id}`, "id\n")).rejects.toThrow(/not_terminal_owner: .*agent Main/);
 		await expect(worker.writeUrl(`term://${id}/kill`, "")).rejects.toThrow(/not_terminal_owner/);
 		expect(alive(pid)).toBe(true);
-		expect(await worker.readUrl(`term://${id}`)).toContain("mine-42");
+		expect(await shows(worker, id, "mine-42")).toBe(true);
 	});
 });
 
@@ -220,57 +286,59 @@ describe("the end of the conversation", () => {
 	test.each([
 		["omp shutting down", { type: "session_shutdown" }],
 		["a switch to a new conversation", { type: "session_switch", reason: "new", previousSessionFile: undefined }],
-	] as const)("%s ends the km client and keeps the session readable", async (_name, event) => {
+	] as const)("%s ends the ssh client and keeps the session readable", async (_name, event) => {
 		const main = await plugin();
 		const { result, pid } = await main.open({ input: "echo kept-$((40+2))\n" });
+		expect(await shows(main, idOf(result), "kept-42")).toBe(true);
 		await main.emit(event);
 		expect(await gone(pid)).toBe(true);
 		expect(await main.readUrl(`term://${idOf(result)}`)).toContain("kept-42");
 	});
 });
 
-describe("--recreate after a redeploy", () => {
-	test("is passed by exactly one of several parallel container_exec calls, and by none after them", async () => {
-		const main = await plugin();
-		await main.exec();
-		await world.redeploy();
-		const opened = await Promise.all(Array.from({ length: 4 }, () => main.exec()));
-		const commands = opened.map(({ details }) => JSON.stringify(details));
-		expect(commands.filter((command) => command.includes(" --recreate "))).toHaveLength(1);
-		expect(clientPids()).toHaveLength(5);
-		expect(await main.exec()).not.toMatchObject(RECREATING);
-	});
+describe("the container shell and its running program end", () => {
+	test.each<[string, (main: PluginInstance, id: string, client: number) => Promise<unknown>]>([
+		["with kill_session", (main, id) => main.call("kill_session", { job_id: id })],
+		["with the term:// kill address", (main, id) => main.writeUrl(`term://${id}/kill`, "")],
+		["when omp shuts down", (main) => main.emit({ type: "session_shutdown" })],
+		["when the conversation is switched", (main) => main.emit({ type: "session_switch", reason: "new", previousSessionFile: undefined })],
+		["when the ssh client is killed", async (_main, _id, client) => process.kill(client, "SIGKILL")],
+	])(
+		"%s",
+		async (_name, end) => {
+			const main = await plugin();
+			const { result, pid } = await main.open({ input: `echo "pid $$."; ${PROGRAM}\n` });
+			const pids = await containerPids(main, idOf(result), 2);
+			expect(pids.map(alive)).toEqual([true, true]);
+			await end(main, idOf(result), pid);
+			expect(await ended(pids)).toBe(true);
+		},
+		20_000,
+	);
 
-	test("is left to the next call when the conversation is switched while the call prepares", async () => {
+	test("with exit, also when the program runs in the background and ignores the hangup", async () => {
 		const main = await plugin();
-		await main.exec();
-		await world.redeploy();
-		const held = world.holdPreparation();
-		const outcome = outcomeOf(main.exec());
-		await held.reached;
-		await main.emit({ type: "session_switch", reason: "new", previousSessionFile: undefined });
-		held.release();
-		expect(await outcome).toContain("no terminal opened");
-		expect(await waitFor(() => clientPids().length === 0, 2_000)).toBe(true);
-		expect(await main.exec()).toMatchObject(RECREATING);
-		expect(await main.exec()).not.toMatchObject(RECREATING);
-	});
+		const id = idOf((await main.open({ input: `trap '' HUP; ${PROGRAM} &\n` })).result);
+		const pids = await containerPids(main, id, 1);
+		expect((await main.steps(id, "line exit 3\nexit")).details).toMatchObject({ status: "exited", exit_code: 3 });
+		expect(pids.map(alive)).toEqual([false]);
+	}, 20_000);
 
-	test("is left to the next call when the call is cancelled while it prepares", async () => {
-		const main = await plugin();
-		await main.exec();
-		await world.redeploy();
-		const before = clientPids();
-		const held = world.holdPreparation();
-		const cancel = new AbortController();
-		const outcome = outcomeOf(main.exec({}, cancel.signal));
-		await held.reached;
-		cancel.abort();
-		held.release();
-		expect(await outcome).toContain("no terminal opened");
-		expect(clientPids()).toEqual(before);
-		expect(await main.exec()).toMatchObject(RECREATING);
-	});
+	test.if(process.platform === "linux").each([
+		["has a session of its own", `setsid ${PROGRAM} &\n`],
+		["has a cleared environment", `env -i ${PROGRAM} &\n`],
+		["has a cleared environment and ignores the hangup", `env -i sh -c 'trap "" HUP; echo "pid $$."; exec sleep 300' &\n`],
+	])(
+		"also when the program %s",
+		async (_name, input) => {
+			const main = await plugin();
+			const id = idOf((await main.open({ input })).result);
+			const pids = await containerPids(main, id, 1);
+			await main.call("kill_session", { job_id: id });
+			expect(await ended(pids)).toBe(true);
+		},
+		20_000,
+	);
 });
 
 test("cterm:// is an unknown scheme", async () => {

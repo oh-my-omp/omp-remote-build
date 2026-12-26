@@ -12,17 +12,6 @@ interface ToolDoc {
 
 const TOPIC_INDEX_HEADER = "Topics — read the one a call needs before making it:";
 
-const exitCodes: ToolTopic = {
-	when: "before relying on a command's exit status",
-	body: [
-		"# Exit codes",
-		"",
-		"A container session runs the local `km` client, and km always exits 0. An `exit_code`, a signal or an `abnormal_return` reported for the session, by any tool or at its `term://` address, is that client's, never a command's in the container.",
-		"",
-		"Read a command's exit code from the container shell output instead, e.g. run `echo $?` right after the command.",
-	].join("\n"),
-};
-
 const TOOL_DOCS = {
 	container_exec: {
 		body: "Open a shell terminal in this worktree's remote-build container to run project commands.",
@@ -32,7 +21,7 @@ const TOOL_DOCS = {
 				body: [
 					"# Container sessions",
 					"",
-					"Every `container_exec` call opens a new shell in the container as a terminal of omp-actual-terminal and returns its `job_id` and `terminal_url`. Operate it by that `job_id` with the same tools as a terminal that `bash` opened with `pty: true`:",
+					"Every `container_exec` call starts a shell of its own in the container, with its own directory, variables, input and screen, as a terminal of omp-actual-terminal, and returns its `job_id` and `terminal_url`. Operate it by that `job_id` with the same tools as a terminal that `bash` opened with `pty: true`:",
 					"",
 					"- `terminal_steps` types lines, presses keys and waits; syntax: `help://terminal_steps/operations`.",
 					"- `monitor` wakes you when matching output appears or the session ends; see `help://monitor/subscription`.",
@@ -43,10 +32,13 @@ const TOOL_DOCS = {
 					"",
 					"Container sessions and local terminals share one limit of 64 open terminals.",
 					"",
-					"A session closes when its `km` client ends (e.g. you type `exit`), when it is killed, and when the conversation ends, is switched or is branched. `remote_env_init` recreates the container, which also ends every open session.",
+					"A session closes when its shell ends (e.g. you type `exit`), when it is killed, and when the conversation ends, is switched or is branched. Everything started in it then ends in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. `remote_env_init` recreates the container, which also ends every open session.",
+					"",
+					"When the network to the build host drops, programs keep running in the container until the host's TCP connection times out, which can take hours.",
+					"",
+					"The session's `exit_code` is the container shell's; 255 also means that the ssh connection failed. For one command's exit code, run `echo $?` right after it.",
 				].join("\n"),
 			},
-			"exit-codes": exitCodes,
 		},
 	},
 	remote_env_init: {

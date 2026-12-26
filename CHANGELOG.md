@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - omp-actual-terminal must now be installed, in a release that has the terminal opener, and enabled. If it is not installed or is an older release, omp-remote-build does not load at all; if it is installed but not enabled, `container_exec` is refused with an error that names it. Update both plugins together
+- The host setting `bin.km` is removed: container sessions connect with `ssh` and `docker exec` instead of `km`. Delete the `km` line from `remote-build.json` in omp's agent directory; a file that still has it is refused with an error that names the field
 - `container_exec` is available to the main agent only. Subagents, the preparer included, run container commands with omp's own `bash`
 - `container_exec` opens a terminal of omp-actual-terminal, operated with that plugin's tools: `terminal_steps`, `monitor`, `set_on_exit`, `list_sessions` and `kill_session`
 - Removed `container_write_stdin`. Use `terminal_steps` to type, press keys and wait in a container session, and `monitor` to be woken by its output
@@ -16,7 +17,7 @@
 
 ### Added
 
-- A subagent in a remote-build worktree is told once how to run commands in that worktree's container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code; commands longer than 300 s need its `timeout` parameter, at most 3600
+- A subagent in a remote-build worktree is told once how to run commands in that worktree's container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code. A command still running after 60 s returns a job ID first and delivers both when it ends; `bash` ends a command after 300 s, also in the background, unless its `timeout` parameter, at most 3600, says otherwise
 - `monitor` and the exit wake of `set_on_exit` work for container sessions
 - A container session's history and final screen are kept with the conversation and stay readable at its `term://` address after it closes and after the conversation is resumed; without a session file (`--no-session`) they are readable until omp quits
 
@@ -25,10 +26,13 @@
 - `container_exec` is shown with the same card as local terminals
 - The preparer installs, builds and tests in the container with `bash` instead of container sessions
 - A subagent's `remote_env_init` report says to run project commands with `bash`
-- A container session closes as soon as its `km` client exits; its final screen is in the result of the call that saw the exit and at its `term://` address
+- A container session closes as soon as its shell exits; its final screen is in the result of the call that saw the exit and at its `term://` address
+- A container session reports the exit code of its shell instead of the local client's
 
 ### Fixed
 
+- Every `container_exec` starts a shell of its own in the container. Sessions in one container used to share one shell, with its directory, variables, input and screen
+- When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 
 ## [0.4.0] - 2026-12-23

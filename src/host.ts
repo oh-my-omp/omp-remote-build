@@ -10,7 +10,7 @@ export function hostConfigPath(): string {
 
 const KNOWN_FIELDS: Record<keyof HostConfig, true> = { ssh: true, remoteRoot: true, komodo: true, bin: true };
 const KNOWN_KOMODO_FIELDS: Record<keyof HostConfig["komodo"], true> = { endpoint: true, server: true, endpointsDir: true };
-const KNOWN_BIN_FIELDS: Record<keyof HostConfig["bin"], true> = { km: true, mutagen: true, baoExec: true };
+const KNOWN_BIN_FIELDS: Record<keyof HostConfig["bin"], true> = { mutagen: true, baoExec: true };
 
 export async function loadHost(): Promise<HostConfig> {
 	const path = hostConfigPath();
@@ -50,7 +50,6 @@ export async function loadHost(): Promise<HostConfig> {
 			endpointsDir: endpointsDir.startsWith("~/") ? join(homedir(), endpointsDir.slice(2)) : endpointsDir,
 		},
 		bin: {
-			km: text(bin.km ?? "km", "bin.km"),
 			mutagen: text(bin.mutagen ?? "mutagen", "bin.mutagen"),
 			baoExec: text(bin.baoExec ?? "bao-exec", "bin.baoExec"),
 		},

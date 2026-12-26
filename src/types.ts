@@ -7,7 +7,6 @@ export interface HostConfig {
 		readonly endpointsDir: string;
 	};
 	readonly bin: {
-		readonly km: string;
 		readonly mutagen: string;
 		readonly baoExec: string;
 	};

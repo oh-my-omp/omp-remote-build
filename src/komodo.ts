@@ -82,8 +82,6 @@ type ContainerProcess =
 	| { readonly kind: "service" }
 	| { readonly kind: "once"; readonly entrypoint: string | null; readonly argv: readonly string[] };
 
-const recreatedContainers = new Set<string>();
-
 function record(value: unknown, field: string): Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
 		throw new RemoteBuildError({ kind: "komodo-shape", field, expected: "object" });
@@ -429,7 +427,6 @@ export async function ensureContainer(host: HostConfig, spec: ContainerSpec, mod
 	const { deployment, fresh } = await upsertDeployment(endpoint, host, spec, { kind: "service" });
 	if (mode === "ensure" && !fresh && (await containerState(endpoint, deployment.id)) === "running") return;
 	await deploy(endpoint, deployment.id);
-	recreatedContainers.add(spec.name);
 	await waitRunning(endpoint, deployment.id);
 }
 
@@ -536,27 +533,6 @@ export async function containerRunning(host: HostConfig, name: string): Promise<
 		return inspected !== undefined && boolean(inspected.Running, "State.Running");
 	}
 	return state === "running" || state === "paused" || state === "restarting" || state === "stopping" || state === "removing";
-}
-
-export interface ExecTransport {
-	readonly env: Readonly<Record<string, string>>;
-	open<T>(start: (command: readonly string[]) => Promise<T>): Promise<T>;
-}
-
-export async function execTransport(host: HostConfig, container: string, shell: string): Promise<ExecTransport> {
-	const endpoint = await loadEndpoint(host);
-	return {
-		env: { KOMODO_CLI_HOST: endpoint.host, KOMODO_CLI_KEY: endpoint.key, KOMODO_CLI_SECRET: endpoint.secret },
-		open: async (start) => {
-			const recreate = recreatedContainers.delete(container);
-			try {
-				return await start([host.bin.km, "exec", "--server", host.komodo.server, ...(recreate ? ["--recreate"] : []), container, shell]);
-			} catch (error) {
-				if (recreate) recreatedContainers.add(container);
-				throw error;
-			}
-		},
-	};
 }
 
 export async function komodoReachable(host: HostConfig): Promise<void> {

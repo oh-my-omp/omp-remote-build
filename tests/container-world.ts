@@ -27,7 +27,7 @@ import { registerContainerTools } from "../src/container-tools.ts";
 import { envContainerSpec, prepareEnv } from "../src/environment.ts";
 import { ensureContainer } from "../src/komodo.ts";
 import type { PreparedEnv } from "../src/types.ts";
-import { LOOPBACK_IMAGE, startLoopbackHost } from "./loopback-host.ts";
+import { LOOPBACK_IMAGE, LOOPBACK_PROMPT, startLoopbackHost } from "./loopback-host.ts";
 
 export const TERMINAL_ID = /^[0-9a-f]{16}$/;
 
@@ -180,7 +180,7 @@ export const gone = (pid: number): Promise<boolean> => waitFor(() => !alive(pid)
 export function clientPids(): number[] {
 	const listed = Bun.spawnSync(["ps", "-axo", "pid=,ppid=,command="]).stdout.toString();
 	return listed.split("\n").flatMap((line) => {
-		const match = /^\s*(\d+)\s+(\d+)\s+\/bin\/sh -i$/.exec(line.trimEnd());
+		const match = /^\s*(\d+)\s+(\d+)\s+.*(?:loopback-bin\/ssh -tt|loopback-tty\.ts ssh) /.exec(line);
 		return match !== null && Number(match[2]) === process.pid ? [Number(match[1])] : [];
 	});
 }
@@ -312,6 +312,11 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 		return tool.definition.execute(`call-${++calls}`, params, signal, undefined, context);
 	};
 	const exec: PluginInstance["exec"] = (params = {}, signal) => call("container_exec", { yield_time_ms: 250, ...params }, signal);
+	const readUrl: PluginInstance["readUrl"] = async (url) => {
+		const read = await BUILTIN_TOOLS.read(toolSession);
+		if (read === null) throw new Error("omp has no read tool");
+		return textOf(await read.execute(`read-${++calls}`, { path: url }));
+	};
 	await emit({ type: "session_start" });
 	return {
 		jobs,
@@ -326,14 +331,13 @@ export async function startPlugin(world: ContainerWorld, options: PluginOptions 
 			const [pid, ...others] = clientPids().filter((candidate) => !before.has(candidate));
 			if (pid === undefined || others.length > 0)
 				throw new Error(`container_exec started ${others.length + (pid === undefined ? 0 : 1)} clients`);
+			const url = `term://${idOf(result)}`;
+			if (!(await waitFor(async () => (await readUrl(url)).includes(LOOPBACK_PROMPT.trim()), 10_000)))
+				throw new Error(`no container shell answered:\n${await readUrl(url)}`);
 			return { result, pid };
 		},
 		steps: (id, steps) => call("terminal_steps", { job_id: id, steps }),
-		readUrl: async (url) => {
-			const read = await BUILTIN_TOOLS.read(toolSession);
-			if (read === null) throw new Error("omp has no read tool");
-			return textOf(await read.execute(`read-${++calls}`, { path: url }));
-		},
+		readUrl,
 		writeUrl: async (url, content) => {
 			const write = await BUILTIN_TOOLS.write(toolSession);
 			if (write === null) throw new Error("omp has no write tool");

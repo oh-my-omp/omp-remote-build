@@ -42,7 +42,7 @@ const env: PreparedEnv = {
 		ssh: "build",
 		remoteRoot: "/srv/rb",
 		komodo: { endpoint: "e", server: "s", endpointsDir: "/tmp" },
-		bin: { km: "/usr/bin/false", mutagen: "/usr/bin/false", baoExec: "/usr/bin/false" },
+		bin: { mutagen: "/usr/bin/false", baoExec: "/usr/bin/false" },
 	},
 };
 
@@ -92,10 +92,7 @@ const JOB_ID = "00c0de0000000003";
 
 function sessionResult(output: string, ending: Readonly<Record<string, unknown>>): AgentToolResult<unknown> {
 	return {
-		content: [
-			{ type: "text", text: `[running] job_id: ${JOB_ID}\n---\n${output}` },
-			{ type: "text", text: "note: km always exits 0" },
-		],
+		content: [{ type: "text", text: `[running] job_id: ${JOB_ID}\n---\n${output}` }],
 		details: {
 			operation: "bash",
 			job_id: JOB_ID,
@@ -103,7 +100,7 @@ function sessionResult(output: string, ending: Readonly<Record<string, unknown>>
 			output,
 			log_path: "/tmp/c.log",
 			cwd: env.root,
-			command: "km exec --server s rb-e1 bash",
+			command: "ssh build docker exec -it rb-e1 bash",
 			...ending,
 		},
 	};
@@ -145,7 +142,7 @@ test("a container_exec card in Tern shows the shell input, the container screen 
 	expect(kinds(body)).toEqual(["code", "ansi", "text"]);
 	expect(propsOf(body.children()[1]!, "ansi").text).toBe("exec-42\n$ ");
 	expect(shown(body)).toContain(`background · terminal ${JOB_ID}`);
-	for (const marker of ["[running]", "note:", "---", "job_id:"]) expect(shown(body)).not.toContain(marker);
+	for (const marker of ["[running]", "---", "job_id:"]) expect(shown(body)).not.toContain(marker);
 });
 
 test("a container_exec card in the terminal starts with the label and the input, and ends with how the session stands", () => {

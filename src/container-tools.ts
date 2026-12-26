@@ -3,13 +3,11 @@ import type { ExtensionAPI, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { terminalOpener } from "omp-actual-terminal/src/terminal-opener.ts";
 import { tr } from "../omomp-shared/i18n.ts";
 import { omompTool, verbatim } from "../omomp-shared/tool-entry.ts";
-import { containerRunning, execTransport } from "./komodo.ts";
+import { containerTarget, containerTerminal } from "./container-command.ts";
+import { containerRunning } from "./komodo.ts";
 import { execHooks, toolLabel } from "./render.ts";
 import { toolDescription, toolDocTopics } from "./tool-docs.ts";
 import type { PreparedEnv } from "./types.ts";
-
-const EXIT_NOTE =
-	"km always exits 0; this is only the local transport's exit code. Read command exit codes from the container shell output, e.g. echo $? immediately after the command.";
 
 const execSchema = z.object({
 	input: verbatim(z.string().optional().describe("Optional initial shell input written verbatim (include trailing newline to execute).")),
@@ -44,24 +42,21 @@ export function registerContainerTools(pi: ExtensionAPI, ensureEnv: (cwd: string
 			if (!(await containerRunning(env.host, env.container))) {
 				throw new Error(`Container ${env.container} is not running. Call remote_env_init to prepare this worktree's environment.`);
 			}
-			const transport = await execTransport(env.host, env.container, env.config.shell);
-			const terminal = await transport.open((command) =>
-				opener.open(
-					{
-						command,
-						displayCommand: command.join(" "),
-						title: tr(`Container ${env.container}`, `容器 ${env.container}`),
-						shell: env.config.shell,
-						cwd: env.root,
-						env: { ...process.env, ...transport.env },
-						cols: 120,
-						rows: 30,
-					},
-					signal,
-				),
+			const target = containerTarget(env);
+			const terminal = await opener.open(
+				{
+					command: containerTerminal(target, crypto.randomUUID()),
+					displayCommand: `ssh ${target.ssh} docker exec -it ${target.container} ${target.shell}`,
+					title: tr(`Container ${env.container}`, `容器 ${env.container}`),
+					shell: target.shell,
+					cwd: env.root,
+					env: process.env,
+					cols: 120,
+					rows: 30,
+				},
+				signal,
 			);
-			const result = await terminal.observe({ input: params.input, yieldTimeMs: params.yield_time_ms, signal, onUpdate });
-			return { ...result, content: [...result.content, { type: "text" as const, text: `note: ${EXIT_NOTE}` }] };
+			return terminal.observe({ input: params.input, yieldTimeMs: params.yield_time_ms, signal, onUpdate });
 		},
 	} satisfies ToolDefinition<typeof execSchema> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(execTool));
