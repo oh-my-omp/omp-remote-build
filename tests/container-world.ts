@@ -18,8 +18,9 @@ import type { ExtensionRuntime as RuntimeActions } from "@oh-my-pi/pi-coding-age
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cleanupIsolation, ensureIsolation, type IsolationHandle } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __saveDirsForTests, setAgentDir, setWorktreesDir } from "@oh-my-pi/pi-utils/dirs";
 import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
 import { stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { createAgentEnvironments } from "../src/agent-environments.ts";
@@ -48,6 +49,7 @@ export interface ContainerWorld {
 	readonly cwd: string;
 	readonly ensureEnv: (cwd: string) => Promise<PreparedEnv>;
 	addWorktree(name: string): Promise<string>;
+	isolate(agent: string): Promise<string>;
 	holdPreparation(): HeldPreparation;
 	holdCreation(): HeldPreparation;
 	redeploy(): Promise<void>;
@@ -135,6 +137,8 @@ export async function openWorld(): Promise<ContainerWorld> {
 	await Promise.all([creations, path.join(root, "loopback-created")].map((file) => writeFile(file, "")));
 	const restoreDirs = __saveDirsForTests();
 	setAgentDir(agentDir);
+	setWorktreesDir(path.join(root, "isolated"));
+	const isolations: IsolationHandle[] = [];
 	const restoreShell = await useUncachedShell(root, loopback.env?.PATH);
 	const restoreSpawn = spawnWithCurrentEnv();
 	const own = createAgentEnvironments({ name: "world-0" as AgentName, image: "project", ownWorktree: undefined });
@@ -157,6 +161,11 @@ export async function openWorld(): Promise<ContainerWorld> {
 			});
 			if ((await child.exited) !== 0) throw new Error(await new Response(child.stderr).text());
 			return added;
+		},
+		isolate: async (agent) => {
+			const isolation = await ensureIsolation(cwd, agent);
+			isolations.push(isolation);
+			return realpath(isolation.mergedDir);
 		},
 		holdPreparation: () => {
 			const reached = Promise.withResolvers<void>();
@@ -212,6 +221,8 @@ export async function openWorld(): Promise<ContainerWorld> {
 		},
 		dispose: async () => {
 			await own.end();
+			await Promise.all(isolations.map(cleanupIsolation));
+			setWorktreesDir(undefined);
 			restoreDirs();
 			restoreSpawn();
 			restoreShell();
