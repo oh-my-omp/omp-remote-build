@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
 ### Breaking Changes
 
 - omp-actual-terminal must now be installed, in a release that has the terminal opener, and enabled. If it is not installed or is an older release, omp-remote-build does not load at all; if it is installed but not enabled, `container_exec` is refused with an error that names it. Update both plugins together
