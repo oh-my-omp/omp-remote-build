@@ -33,6 +33,13 @@ export type EnvId = string & { readonly __brand: "EnvId" };
 
 export type ProjectId = string & { readonly __brand: "ProjectId" };
 
+export type AgentName = string & { readonly __brand: "AgentName" };
+
+export interface Project {
+	readonly root: string;
+	readonly config: RemoteBuildConfig;
+}
+
 export interface DockerfileRef {
 	readonly path: string;
 	readonly sha256: string;
@@ -41,18 +48,13 @@ export interface DockerfileRef {
 
 export interface PreparedEnv {
 	readonly id: EnvId;
+	readonly agent: AgentName;
 	readonly root: string;
 	readonly remotePath: string;
-	readonly mutagenSession: string;
 	readonly container: string;
 	readonly config: RemoteBuildConfig;
 	readonly host: HostConfig;
 }
-
-export type EnvState =
-	| { readonly kind: "preparing"; readonly done: Promise<PreparedEnv> }
-	| { readonly kind: "ready"; readonly env: PreparedEnv }
-	| { readonly kind: "failed"; readonly error: string };
 
 export interface MutagenIgnoreRules {
 	readonly patterns: readonly string[];

@@ -6,9 +6,9 @@ export function shQuote(s: string): string {
 	return `'${s.replaceAll("'", `'\\''`)}'`;
 }
 
-export async function writeRemoteFile(host: HostConfig, path: string, content: string | StdinSource): Promise<void> {
+export async function writeRemoteFile(host: HostConfig, path: string, content: string | StdinSource, holding?: number): Promise<void> {
 	const stdin: StdinSource = typeof content === "string" ? { kind: "bytes", bytes: new TextEncoder().encode(content) } : content;
-	await run(["ssh", host.ssh, `mkdir -p ${shQuote(dirname(path))} && cat > ${shQuote(path)}`], { stdin, stdout: "ignore" });
+	await run(["ssh", host.ssh, `mkdir -p ${shQuote(dirname(path))} && cat > ${shQuote(path)}`], { stdin, stdout: "ignore", holding });
 }
 
 export async function readRemoteFile(host: HostConfig, path: string): Promise<string | undefined> {

@@ -1,21 +1,22 @@
+import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { ExtensionAgentIdentity, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { ExtensionAgentIdentity, ExtensionAPI, ExtensionContext, SessionSwitchEvent } from "@oh-my-pi/pi-coding-agent";
 import { applyActiveTools } from "../omomp-shared/active-tools.ts";
 import { createDeltaStream, type Delta } from "../omomp-shared/context-delta.ts";
 import { tr } from "../omomp-shared/i18n.ts";
+import { type AgentEnvironments, createAgentEnvironments } from "./agent-environments.ts";
 import { CONFIG_PATH, loadConfig } from "./config.ts";
 import { subagentGuide } from "./container-command.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { humanErrorMessage, RemoteBuildError } from "./diagnostics.ts";
-import { checkHost, containerNameFor, envIdFor, isMainCheckout, prepareEnv, worktreeRoot } from "./environment.ts";
+import { checkHost, containerNameFor, envIdFor, isMainCheckout, shortHash, slugOf, worktreeRoot } from "./environment.ts";
 import { loadHost } from "./host.ts";
 import { registerInitTools } from "./init.ts";
-import { findSession, flush } from "./mutagen.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
 import { createRemoteBuildStatus } from "./status.ts";
-import type { EnvState, HostConfig, PreparedEnv, RemoteBuildConfig } from "./types.ts";
+import type { AgentName, HostConfig, Project } from "./types.ts";
 
 const WORKTREE_COMMAND = /^\/(?:wt|worktree)(?:\s|$)/;
 
@@ -47,85 +48,68 @@ const PLUGIN_TOOLS: Record<string, true> = {
 };
 
 export default function remoteBuild(pi: ExtensionAPI) {
-	const envs = new Map<string, EnvState>();
+	let own: AgentEnvironments | undefined;
 
-	const begin = (root: string, config: RemoteBuildConfig): Promise<PreparedEnv> => {
-		const done = prepareEnv(root, config).then(
-			(env) => {
-				envs.set(root, { kind: "ready", env });
-				return env;
-			},
-			(error: unknown) => {
-				envs.set(root, { kind: "failed", error: errorMessage(error) });
-				throw error;
-			},
-		);
-		done.catch(() => {});
-		envs.set(root, { kind: "preparing", done });
-		return done;
+	const environments = (ctx: ExtensionContext): AgentEnvironments => {
+		own ??= createAgentEnvironments({
+			name: agentNameFor(ctx),
+			image: ctx.agent.name === PREPARER_AGENT_NAME ? "candidate" : "project",
+			ownWorktree: isIsolatedSubagent(ctx) ? canonicalPath(ctx.cwd) : undefined,
+		});
+		return own;
 	};
 
-	const stateFor = (cwd: string): EnvState | undefined => {
-		const real = canonicalPath(cwd);
-		if (real === undefined) return undefined;
-		for (const [root, state] of envs) {
-			const inside = relative(root, real);
-			if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside)) return state;
+	const projectOf = async (ctx: ExtensionContext): Promise<Project> => {
+		const project = await projectConfig(ctx.cwd);
+		if (project === undefined) throw new Error(`${ctx.cwd} is not in a remote-build project (no ${CONFIG_PATH})`);
+		if (!isIsolatedSubagent(ctx) && (await isMainCheckout(project.root))) {
+			throw new Error(`remote-build environments exist only in git worktrees; ${project.root} is the main checkout`);
 		}
-		return undefined;
+		return project;
 	};
 
-	const ensureEnv = async (cwd: string): Promise<PreparedEnv> => {
-		const state = stateFor(cwd);
-		if (state === undefined) {
-			const project = await projectConfig(cwd);
-			if (project === undefined) throw new Error(`${cwd} is not in a remote-build project (no ${CONFIG_PATH})`);
-			if (await isMainCheckout(project.root)) {
-				throw new Error(`remote-build environments exist only in git worktrees; ${project.root} is the main checkout`);
-			}
-			return begin(project.root, project.config);
-		}
-		switch (state.kind) {
-			case "ready":
-				return state.env;
-			case "preparing":
-				return state.done;
-			case "failed":
-				throw new Error(`remote-build environment failed: ${state.error}`);
-		}
-	};
-
-	const beginIfSynced = async (project: Project): Promise<void> => {
-		if (await isMainCheckout(project.root)) return;
-		if (await findSession(await loadHost(), envIdFor(project.root))) void begin(project.root, project.config).catch(() => {});
-	};
-
-	const adoptForCommand = async (cwd: string, command: unknown): Promise<void> => {
-		const project = await projectConfig(cwd);
-		if (project === undefined || typeof command !== "string") return;
-		if (command.includes(containerNameFor(envIdFor(project.root)))) await beginIfSynced(project);
-	};
-
-	const containerGuide = async (agent: ExtensionAgentIdentity, project: Project): Promise<string | undefined> => {
-		if (agent.kind !== "sub" || agent.name === PREPARER_AGENT_NAME) return undefined;
-		if (stateFor(project.root) === undefined && (await isMainCheckout(project.root))) return undefined;
+	const containerGuide = async (ctx: ExtensionContext, project: Project): Promise<string | undefined> => {
+		if (ctx.agent.kind !== "sub") return undefined;
+		const isolated = isIsolatedSubagent(ctx);
+		if (!isolated && (await isMainCheckout(project.root))) return undefined;
 		let host: HostConfig;
 		try {
 			host = await loadHost();
 		} catch (error) {
 			return `Project commands cannot run in this worktree's remote-build container: ${errorMessage(error)}`;
 		}
-		return subagentGuide({
-			ssh: host.ssh,
-			container: containerNameFor(envIdFor(project.root)),
-			shell: project.config.shell,
-			workdir: project.config.workdir,
-		});
+		return subagentGuide(
+			{
+				ssh: host.ssh,
+				container: containerNameFor(envIdFor(project.root), environments(ctx).name),
+				shell: project.config.shell,
+				workdir: project.config.workdir,
+			},
+			{
+				prepareTool: ctx.agent.name === PREPARER_AGENT_NAME ? "remote_env_build_image" : "remote_env_init",
+				hostCopy: isolated ? "deleted" : "kept",
+			},
+		);
 	};
 
-	registerContainerTools(pi, ensureEnv);
+	const namesOwnContainer = async (ctx: ExtensionContext, command: unknown): Promise<boolean> => {
+		if (own === undefined || typeof command !== "string" || !command.includes(own.name)) return false;
+		const project = await projectConfig(ctx.cwd);
+		return project !== undefined && command.includes(containerNameFor(envIdFor(project.root), own.name));
+	};
+
+	const endAgent = async (): Promise<void> => own?.end();
+
+	registerContainerTools(pi, async (ctx) => {
+		const signal = environments(ctx).life();
+		return environments(ctx).verified(await projectOf(ctx), signal);
+	});
 	const status = createRemoteBuildStatus();
-	registerInitTools(pi, ensureEnv, status);
+	registerInitTools(
+		pi,
+		{ of: environments, synced: async (ctx, signal) => environments(ctx).synced(await projectOf(ctx), signal) },
+		status,
+	);
 
 	let baseline: ReadonlySet<string> = new Set();
 	let reconciledCwd: string | undefined;
@@ -158,7 +142,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 		const unavailable = [...baseline].filter((name) => !available.includes(name));
 		const parts: string[] = [];
 		if (unavailable.length > 0) parts.push(unavailableBody(unavailable, availability));
-		const guide = availability.kind === "project" ? await containerGuide(ctx.agent, availability.project) : undefined;
+		const guide = availability.kind === "project" ? await containerGuide(ctx, availability.project) : undefined;
 		if (guide !== undefined) parts.push(guide);
 		return parts.length === 0 ? { kind: "none" } : { kind: "text", body: parts.join("\n\n") };
 	};
@@ -167,8 +151,14 @@ export default function remoteBuild(pi: ExtensionAPI) {
 		ctx.ui.notify(`${tr("remote-build: updating tools failed: ", "remote-build：更新工具失败：")}${humanErrorMessage(error)}`, "warning");
 	};
 
-	pi.on("session_switch", async (_event, ctx) => {
+	pi.on("session_switch", async (event, ctx) => {
+		if (isOtherConversation(event, ctx)) await endAgent();
 		await startLifecycle(ctx, false).catch((error: unknown) => warnToolsFailed(ctx, error));
+	});
+	pi.on("session_branch", endAgent);
+	pi.on("session_shutdown", endAgent);
+	pi.on("agent_end", async (event, ctx) => {
+		if (ctx.agent.kind === "sub" && event.willContinue !== true) await endAgent();
 	});
 	pi.on("turn_start", () => {
 		deltas.turnStarted();
@@ -203,9 +193,13 @@ export default function remoteBuild(pi: ExtensionAPI) {
 				const root = await worktreeRoot(moved);
 				const preparing = status.begin(ctx.ui, `${tr("remote-build: preparing ", "remote-build：正在准备 ")}${root}`);
 				try {
-					const env = await begin(root, source.config);
+					const env = await environments(ctx).running({ root, config: source.config }, environments(ctx).life());
 					ctx.ui.notify(`${tr("remote-build: ready ", "remote-build：已就绪 ")}${env.container} <- ${root}`, "info");
 				} catch (error) {
+					if (error instanceof RemoteBuildError && error.diagnostic.kind === "image-missing") {
+						ctx.ui.notify(`${tr("remote-build: files synced, ", "remote-build：文件已同步，")}${humanErrorMessage(error)}`, "info");
+						return;
+					}
 					ctx.ui.notify(
 						`${tr("remote-build: environment failed for ", "remote-build：环境失败：")}${root}: ${humanErrorMessage(error)}`,
 						"error",
@@ -223,13 +217,13 @@ export default function remoteBuild(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		await startLifecycle(ctx, true).catch((error: unknown) => warnToolsFailed(ctx, error));
+		if (!isIsolatedSubagent(ctx)) return;
+		const signal = environments(ctx).life();
 		const project = await projectConfig(ctx.cwd);
 		if (project === undefined) return;
-		if (ctx.agent.kind === "sub" && isIsolatedSubagent(ctx)) {
-			void begin(project.root, project.config).catch(() => {});
-		} else {
-			await beginIfSynced(project);
-		}
+		void environments(ctx)
+			.synced(project, signal)
+			.catch(() => {});
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -239,24 +233,20 @@ export default function remoteBuild(pi: ExtensionAPI) {
 				return { block: true, reason: unavailableBody([event.toolName], availability) };
 			}
 		}
-		if (event.toolName === "bash" && stateFor(ctx.cwd) === undefined) {
-			await adoptForCommand(ctx.cwd, event.input.command).catch(() => {});
-		}
-		const state = stateFor(ctx.cwd);
-		if (state === undefined || state.kind === "ready") return undefined;
-		if (state.kind === "failed") return { block: true, reason: `remote-build environment failed: ${state.error}` };
+		const signal = environments(ctx).life();
+		if (event.toolName !== "bash" || !(await namesOwnContainer(ctx, event.input.command))) return undefined;
 		try {
-			await state.done;
+			await environments(ctx).running(await projectOf(ctx), signal);
 			return undefined;
 		} catch (error) {
-			return { block: true, reason: `remote-build environment failed: ${errorMessage(error)}` };
+			return { block: true, reason: `remote-build environment failed: ${errorMessage(error)}. The next call tries again` };
 		}
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
 		if (!(event.toolName in NON_WRITING_TOOLS)) {
-			const state = stateFor(ctx.cwd);
-			if (state?.kind === "ready") await flush(state.env.host, state.env.mutagenSession);
+			const cwd = canonicalPath(ctx.cwd);
+			if (cwd !== undefined) await own?.flush(cwd);
 		}
 		if (ctx.sessionManager.getCwd() === reconciledCwd && event.toolName !== "remote_env_init") return undefined;
 		try {
@@ -266,11 +256,6 @@ export default function remoteBuild(pi: ExtensionAPI) {
 			return undefined;
 		}
 	});
-}
-
-interface Project {
-	readonly root: string;
-	readonly config: RemoteBuildConfig;
 }
 
 function worktreeRootByFs(cwd: string): string | null | undefined {
@@ -440,7 +425,31 @@ function unavailableBody(tools: readonly string[], availability: Availability): 
 }
 
 function isIsolatedSubagent(ctx: ExtensionContext): boolean {
-	return ctx.sessionManager.getEntries().some((entry) => entry.type === "session_init" && "isolated" in entry && entry.isolated === true);
+	return (
+		ctx.agent.kind === "sub" &&
+		ctx.sessionManager.getEntries().some((entry) => entry.type === "session_init" && "isolated" in entry && entry.isolated === true)
+	);
+}
+
+function agentNameFor({ agent, sessionManager }: ExtensionContext): AgentName {
+	switch (agent.kind) {
+		case "main":
+			return `main-${shortHash(randomUUID(), 8)}` as AgentName;
+		case "sub": {
+			const label = agent.name === PREPARER_AGENT_NAME ? "preparer" : slugOf(agent.id) || "sub";
+			return `${label}-${shortHash(sessionManager.getSessionId(), 8)}` as AgentName;
+		}
+		default: {
+			const unreachable: never = agent.kind;
+			return unreachable;
+		}
+	}
+}
+
+function isOtherConversation(event: SessionSwitchEvent, ctx: ExtensionContext): boolean {
+	const current = ctx.sessionManager.getSessionFile();
+	if (event.reason !== "resume" || event.previousSessionFile === undefined || current === undefined) return true;
+	return resolve(event.previousSessionFile) !== resolve(current);
 }
 
 function canonicalPath(path: string): string | undefined {

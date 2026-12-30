@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent";
@@ -10,7 +11,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { type ContainerWorld, openWorld, TERMINAL_PLUGIN } from "./container-world.ts";
+import { type ContainerWorld, openWorld, TERMINAL_PLUGIN, waitFor } from "./container-world.ts";
 import { call, lastResult, offeredTools, runTold, SCRIPTED_MODEL, type Script, scriptModel, toldCommands } from "./scripted-model.ts";
 
 const PLUGIN = fileURLToPath(new URL("../src/index.ts", import.meta.url));
@@ -29,6 +30,7 @@ const AGENT: AgentDefinition = {
 interface HostRun {
 	readonly result: Promise<SingleResult>;
 	readonly turns: () => number;
+	cancel(): void;
 }
 
 let world: ContainerWorld;
@@ -75,7 +77,7 @@ async function start(cwd: string, workspace: "shared" | "isolated", script: Scri
 		const ref = AgentRegistry.global().get(id);
 		if (ref !== undefined) AgentRegistry.global().unregister(id, ref);
 	});
-	return { result, turns: scripted.turns };
+	return { result, turns: scripted.turns, cancel: () => aborting.abort() };
 }
 
 beforeAll(async () => {
@@ -126,6 +128,28 @@ describe("a subagent run by omp's executor", () => {
 		expect(offered).not.toContain("container_exec");
 	}, 20_000);
 
+	test("loses its container and record when it hands in, and when it is cancelled during a container command", async () => {
+		const { container } = await world.ensureEnv(world.cwd);
+		let during: readonly string[] = [];
+		const handedIn = await start(world.cwd, "shared", async (turn, context) => {
+			if (turn === 1) return runTold(context, "true");
+			during = await world.containers();
+			return YIELD_DONE;
+		});
+		expect((await handedIn.result).exitCode).toBe(0);
+		expect(during).toHaveLength(2);
+		const onlyMine = async (): Promise<boolean> => `${await world.containers()} ${await world.records()}` === `${container} ${container}`;
+		expect(await waitFor(onlyMine, 5_000)).toBe(true);
+
+		const started = path.join((await world.ensureEnv(world.cwd)).remotePath, "started");
+		const cancelled = await start(world.cwd, "shared", (_turn, context) => runTold(context, "touch started; exec sleep 300"));
+		expect(await waitFor(() => existsSync(started), 10_000)).toBe(true);
+		expect(await onlyMine()).toBe(false);
+		cancelled.cancel();
+		expect((await cancelled.result).exitCode).not.toBe(0);
+		expect(await waitFor(onlyMine, 5_000)).toBe(true);
+	}, 30_000);
+
 	test("in an isolated worktree waits with bash until its environment is prepared", async () => {
 		const worktree = await world.addWorktree("isolated");
 		const held = world.holdPreparation();
@@ -144,8 +168,10 @@ describe("a subagent run by omp's executor", () => {
 		expect(output).toContain("[exit code 3]");
 	}, 20_000);
 
-	test("learns from the error that the container is missing, prepares it with remote_env_init and repeats the command", async () => {
+	test("learns from the refusal that the image is missing, prepares it with remote_env_init and repeats the command", async () => {
 		const worktree = await world.addWorktree("unprepared");
+		await writeFile(path.join(worktree, ".omp", "remote-build.json"), JSON.stringify({ shell: "sh", dockerfile: "Dockerfile" }));
+		await writeFile(path.join(worktree, "Dockerfile"), "FROM scratch\n");
 		const outputs: string[] = [];
 		let report = "";
 		let told: readonly string[] = [];
@@ -167,15 +193,14 @@ describe("a subagent run by omp's executor", () => {
 		});
 		expect((await run.result).exitCode).toBe(0);
 		const env = await world.ensureEnv(worktree);
-		expect(outputs[0]).toContain(`No such container: ${env.container}`);
-		expect(outputs[0]).toContain("[exit code 1]");
+		expect(outputs[0]).toContain("is not on the build host yet; remote_env_init builds it");
 		expect(report).toContain("status: ready");
 		expect(report).not.toContain("container_exec");
 		expect(outputs[1]).toContain(env.remotePath);
 		expect(told).toHaveLength(1);
 	}, 20_000);
 
-	test("sees its edits in an environment that another agent prepared after it started", async () => {
+	test("sees edits made while another agent already synced the worktree", async () => {
 		const worktree = await world.addWorktree("adopted");
 		let output = "";
 		const run = await start(worktree, "shared", async (turn, context) => {
