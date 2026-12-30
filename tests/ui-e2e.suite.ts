@@ -40,7 +40,7 @@ const STATUS_DEPLOY = "remote-build: init deploy";
 const EXEC_OUTPUT = "ui-e2e-42";
 const PROJECT_TOOLS = ["container_exec", "remote_env_init"] as const;
 const PLUGINS = ["node_modules/omp-actual-terminal/src/index.ts", "src/index.ts"];
-const TIMING: LoopbackTiming = { flushMs: 2_500, deployMs: 2_500, failRedeploy: false };
+const TIMING: LoopbackTiming = { flushMs: 2_500, deployMs: 2_500, failDeploy: false };
 const LIVE_TIMEOUT_MS = 60_000;
 
 const REPLAY_FILE = "preparer-session.jsonl";
@@ -51,7 +51,7 @@ const REPLAY_BUILD_TAIL = `#4 [1/2] FROM ui-e2e/base\n#5 [2/2] RUN apk add make\
 const REPLAY_FIELDS: readonly ReportField[] = [
 	field("image", lineValue(`${REPLAY_IMAGE} built`)),
 	field("build_output_tail", tailValue(REPLAY_BUILD_TAIL)),
-	field("container", lineValue(`rb-work-0123456789 recreated from ${REPLAY_IMAGE}; what ran in the old one has ended`)),
+	field("container", lineValue(`rb-work-0123456789-preparer-01234567 recreated from ${REPLAY_IMAGE}; what ran in the old one has ended`)),
 	field("bootstrap", lineValue("none")),
 	field("candidate", lineValue("this Dockerfile and bootstrap are published when your final report has result: success")),
 ];
@@ -603,7 +603,7 @@ function replaySession(cwd: string): string {
 type LiveFlow = {
 	readonly id: string;
 	readonly covers: readonly UiSurfaceTarget[];
-	readonly failRedeploy: boolean;
+	readonly failDeploy: boolean;
 	readonly provider: UiE2eProviderScript;
 	readonly done: string;
 	readonly rows: number;
@@ -622,7 +622,7 @@ function liveScenarios(flow: LiveFlow): readonly UiE2eScenario[] {
 		extensions: PLUGINS,
 		models: [{ id: "main" }],
 		timeoutMs: LIVE_TIMEOUT_MS,
-		fixture: (context: UiE2eFixtureContext) => startLoopbackHost(context, { ...TIMING, failRedeploy: flow.failRedeploy }),
+		fixture: (context: UiE2eFixtureContext) => startLoopbackHost(context, { ...TIMING, failDeploy: flow.failDeploy }),
 		provider: flow.provider,
 		assertCommon: assertProjectTools,
 	} satisfies Partial<UiE2eScenario>;
@@ -662,7 +662,7 @@ export default defineUiE2eSuite({
 		...liveScenarios({
 			id: "loopback-session",
 			covers: [TOOL_CARDS, STATUS_BAR],
-			failRedeploy: false,
+			failDeploy: false,
 			provider: sessionScripted(DONE),
 			done: DONE,
 			rows: 90,
@@ -672,7 +672,7 @@ export default defineUiE2eSuite({
 		...liveScenarios({
 			id: "loopback-deploy-failure",
 			covers: [TOOL_CARDS, STATUS_BAR],
-			failRedeploy: true,
+			failDeploy: true,
 			provider: scripted(SESSION_OPEN_TURNS.slice(0, 1), DONE_FAILED),
 			done: DONE_FAILED,
 			rows: 50,

@@ -14,7 +14,7 @@ const TOPIC_INDEX_HEADER = "Topics — read the one a call needs before making i
 
 const TOOL_DOCS = {
 	container_exec: {
-		body: "Open a shell terminal in this worktree's remote-build container to run project commands.",
+		body: "Open a shell terminal in your remote-build container to run project commands.",
 		topics: {
 			sessions: {
 				when: "before continuing, listing or ending container sessions",
@@ -34,6 +34,8 @@ const TOOL_DOCS = {
 					"",
 					"A session closes when its shell ends (e.g. you type `exit`), when it is killed, and when the conversation ends, is switched or is branched. Everything started in it then ends in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. `remote_env_init` recreates the container, which also ends every open session.",
 					"",
+					"The container is yours alone and starts with the first `container_exec` when its image exists. See `help://remote_env_init/lifecycle` for when it is deleted.",
+					"",
 					"When the network to the build host drops, programs keep running in the container until the host's TCP connection times out, which can take hours.",
 					"",
 					"The session's `exit_code` is the container shell's; 255 also means that the ssh connection failed. For one command's exit code, run `echo $?` right after it.",
@@ -42,7 +44,7 @@ const TOOL_DOCS = {
 		},
 	},
 	remote_env_init: {
-		body: "Prepare this worktree's build container; call before using it and after dependency changes.",
+		body: "Prepare your build container for this worktree; call before using it and after dependency changes.",
 		topics: {
 			lifecycle: {
 				when: "before the first call, or to know what a call replaces and returns",
@@ -53,6 +55,12 @@ const TOOL_DOCS = {
 					"2. Builds the image only when its tag is missing: the tag is keyed by the Dockerfile's content, so an unchanged Dockerfile reuses the cached image.",
 					"3. Recreates the container from the image, which ends every open container session and every command running in it.",
 					"4. Runs the project's bootstrap command and returns a `key: value` report.",
+					"",
+					"# How long the container lives",
+					"",
+					"Every agent has a container of its own, also when several work in one worktree. The main agent's is deleted when the conversation ends, is switched or is branched, a subagent's when it hands in its result, and either when omp quits or crashes. Programs still running in it end then, also those of a command handed to another agent.",
+					"",
+					"The next `container_exec`, or a subagent's next container command, makes it again from the image that exists; when the image is missing the call says so: call `remote_env_init`. Files in the working directory on the build host stay, except those of a subagent with an isolated worktree, whose synced copy is deleted with its container. Programs, and files elsewhere in the container, are gone.",
 				].join("\n"),
 			},
 			dependencies: {
@@ -80,7 +88,7 @@ const TOOL_DOCS = {
 					"Only the `remote-env-preparer` subagent can call this tool; every other agent calls `remote_env_init`.",
 					"",
 					"1. Each call builds the Dockerfile from an empty build context into a content-keyed `rb-project-<project-id>:<hash>` image.",
-					"2. It recreates this worktree's container from that image, ending every open container session and every command running in it, and runs the bootstrap command when one is given.",
+					"2. It recreates your container from that image, ending every open container session and every command running in it, and runs the bootstrap command when one is given.",
 					"3. It keeps that Dockerfile and bootstrap as the latest candidate.",
 					"",
 					`The latest candidate is published to \`${GENERATED_DOCKERFILE}\` and \`${CONFIG_PATH}\` only when your final report has \`result: success\`; report that only after the project builds and its tests pass in the container.`,

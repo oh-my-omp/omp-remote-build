@@ -5,11 +5,12 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { provideOpener } from "omp-actual-terminal/src/terminal-opener.ts";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
+import { createAgentEnvironments } from "./agent-environments.ts";
 import { registerContainerTools } from "./container-tools.ts";
 import { registerInitTools } from "./init.ts";
 import { PREPARER_AGENT_NAME } from "./preparer.ts";
 import { createRemoteBuildStatus } from "./status.ts";
-import type { PreparedEnv } from "./types.ts";
+import type { AgentName, PreparedEnv } from "./types.ts";
 
 const ENSURE_ENV_SENTINEL = "ensureEnv-reached-sentinel";
 
@@ -23,11 +24,12 @@ function collectTools(): Map<string, RegisteredTool> {
 		},
 		on() {},
 	});
-	const ensureEnv = async (_cwd: string): Promise<PreparedEnv> => {
+	const ensureEnv = async (): Promise<PreparedEnv> => {
 		throw new Error(ENSURE_ENV_SENTINEL);
 	};
 	registerContainerTools(pi, ensureEnv);
-	registerInitTools(pi, ensureEnv, createRemoteBuildStatus());
+	const own = createAgentEnvironments({ name: "main-0" as AgentName, image: "project", ownWorktree: undefined });
+	registerInitTools(pi, { of: () => own, synced: ensureEnv }, createRemoteBuildStatus());
 	return tools;
 }
 

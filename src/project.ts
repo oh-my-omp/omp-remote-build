@@ -3,9 +3,10 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { truncateTail } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { CONFIG_PATH } from "./config.ts";
-import { buildImage, imageExists } from "./komodo.ts";
+import { buildImage } from "./containers.ts";
+import { imageExists } from "./komodo.ts";
 import { writeRemoteFile } from "./remote-files.ts";
-import type { DockerfileRef, EnvId, HostConfig, ImageSource, OnceResult, ProjectId } from "./types.ts";
+import type { DockerfileRef, ImageSource, OnceResult, PreparedEnv, ProjectId } from "./types.ts";
 
 export const BASE_IMAGE = "rb-base-archlinux:latest";
 
@@ -17,12 +18,8 @@ export function projectImage(id: ProjectId, sha256: string): string {
 	return `rb-project-${id}:${sha256.slice(0, 16)}`;
 }
 
-export function prepareDir(host: HostConfig, id: EnvId): string {
-	return `${host.remoteRoot}/prepare/${id}`;
-}
-
-export function buildContainerName(id: EnvId): string {
-	return `rb-build-${id}`;
+function buildContainerName({ id, agent }: PreparedEnv): string {
+	return `rb-build-${id}-${agent}`;
 }
 
 export function sha256(content: string): string {
@@ -70,22 +67,22 @@ export interface ProjectBuild {
 }
 
 export async function buildProjectImage(
-	host: HostConfig,
-	env: EnvId,
+	env: PreparedEnv,
 	image: string,
 	build: { readonly contextPath: string; readonly dockerfile: string; readonly text: string },
-	signal: AbortSignal | undefined,
+	signal: AbortSignal,
 ): Promise<ProjectBuild> {
-	const base = stageBases(build.text).includes(BASE_IMAGE) ? await ensureBaseImage(host, env, signal) : "unused";
+	const base = stageBases(build.text).includes(BASE_IMAGE) ? await ensureBaseImage(env, signal) : "unused";
 	const result = await buildImage(
-		host,
+		env.host,
 		{ name: buildContainerName(env), image, contextPath: build.contextPath, dockerfile: build.dockerfile },
 		{ timeoutMs: BUILD_TIMEOUT_MS, signal },
 	);
 	return { base, result };
 }
 
-export async function ensureBaseImage(host: HostConfig, env: EnvId, signal: AbortSignal | undefined): Promise<"present" | "built"> {
+export async function ensureBaseImage(env: PreparedEnv, signal: AbortSignal): Promise<"present" | "built"> {
+	const { host } = env;
 	if (await imageExists(host, BASE_IMAGE)) return "present";
 	const contextPath = `${host.remoteRoot}/base/archlinux`;
 	const dockerfile = await Bun.file(new URL("../images/archlinux.Dockerfile", import.meta.url)).text();

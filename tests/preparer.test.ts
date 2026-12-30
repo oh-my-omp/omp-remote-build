@@ -54,18 +54,23 @@ async function prepare(env: PreparedEnv, script: Script): Promise<PreparerReport
 	}
 }
 
-test("the preparer runs the command its task gives with bash, sees output, working directory and exit code, and has no container terminal", async () => {
+test("the preparer runs the told command with bash in a container of its own, which ends with it while its caller's stays, and has no container terminal", async () => {
 	const env = await world.ensureEnv(world.cwd);
 	let offered: readonly string[] = [];
 	let output = "";
-	const report = await prepare(env, (turn, context) => {
+	let during: readonly string[] = [];
+	const report = await prepare(env, async (turn, context) => {
 		if (turn === 1) {
 			offered = offeredTools(context);
 			return runTold(context, "pwd\necho prepared-$((40+2))\nexit 7", { timeout: 1200 });
 		}
 		output = lastResult(context, "bash");
+		during = await world.containers();
 		return call("yield", { data: REPORT });
 	});
+	expect(during).toEqual([expect.stringMatching(new RegExp(`^rb-${env.id}-preparer-[0-9a-f]{8}$`)), env.container]);
+	expect(await world.containers()).toEqual([env.container]);
+	expect(await world.records()).toEqual([env.container]);
 	expect(report).toEqual(REPORT);
 	expect(output).toContain(`${env.remotePath}\nprepared-42\n`);
 	expect(output).toContain("[exit code 7]");
