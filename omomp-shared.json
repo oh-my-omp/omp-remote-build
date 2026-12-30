@@ -7,7 +7,6 @@
 		"host-probe.ts",
 		"host-stub.ts",
 		"i18n.ts",
-		"internal-url.ts",
 		"tool-entry.ts",
 		"ui-e2e.ts"
 	]

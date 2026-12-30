@@ -284,8 +284,15 @@ async function initEnvironment(
 			report.bootstrap_output_tail = tailValue(boot.output);
 			if (boot.exitCode !== 0) throw new Error(`bootstrap exited ${boot.exitCode}`);
 		}
+		const commands =
+			ctx.agent.kind === "main"
+				? { run: `with container_exec in ${env.container}`, ends: "open container sessions" }
+				: {
+						run: `in ${env.container} with bash, in the form the omp-remote-build/tools reminder gives`,
+						ends: "the commands running in it",
+					};
 		report.usage = lineValue(
-			`run project commands with container_exec in ${env.container}; local edits sync one-way into ${env.config.workdir} after each tool call; files created in the container are not copied back; after dependency changes edit the Dockerfile (the image is cached per Dockerfile content) or call remote_env_init with rebuild "image" or "prepare"; every call recreates the container and ends open container sessions`,
+			`run project commands ${commands.run}; local edits sync one-way into ${env.config.workdir} after each tool call; files created in the container are not copied back; after dependency changes edit the Dockerfile (the image is cached per Dockerfile content) or call remote_env_init with rebuild "image" or "prepare"; every call recreates the container and ends ${commands.ends}`,
 		);
 		return initReport("ready", report);
 	} catch (error) {
@@ -358,7 +365,7 @@ export function registerInitTools(pi: ExtensionAPI, ensureEnv: (cwd: string) => 
 				];
 				if (build.result.exitCode !== 0) throw new ReportFailure(report);
 				const boot = await deployAndBootstrap(env, image, bootstrap, signal);
-				report.push(field("container", lineValue(`${env.container} recreated from ${image}; earlier container sessions have ended`)));
+				report.push(field("container", lineValue(`${env.container} recreated from ${image}; what ran in the old one has ended`)));
 				if (boot === null) {
 					report.push(field("bootstrap", lineValue("none")));
 				} else {

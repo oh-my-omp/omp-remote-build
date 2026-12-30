@@ -1,12 +1,15 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { appendFileSync } from "node:fs";
+import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
+import { sessionGroups } from "omp-actual-terminal/src/session-processes.ts";
 import type { UiE2eFixtureContext, UiE2eFixtureRun } from "../omomp-shared/ui-e2e.ts";
 
 /**
  * A remote-build host that never leaves the machine, for the UI E2E suite: the worktree is a local git worktree,
- * `ssh`, `mutagen`, `bao-exec` and `km` are scripts under the run directory, the remote root is a run directory and
- * Komodo Core is a loopback HTTP server in the suite process. `km exec` opens a local `sh`, so container sessions run.
+ * `ssh`, `docker`, `mutagen` and `bao-exec` are scripts under the run directory, the remote root is a run directory and
+ * Komodo Core is a loopback HTTP server in the suite process. `docker exec` runs a local shell in the directory the deployed
+ * container mounts, which `mutagen sync flush` fills.
  */
 
 export const LOOPBACK_SSH = "ui-e2e-loopback";
@@ -28,6 +31,7 @@ export type LoopbackTiming = {
 	readonly deployMs: number;
 	/** Whether every `Deploy` after the first one completes unsuccessfully. */
 	readonly failRedeploy: boolean;
+	readonly containerState?: () => Promise<void>;
 };
 
 const RequestSchema = z.object({ type: z.string(), params: z.record(z.string(), z.unknown()) });
@@ -46,7 +50,7 @@ function objectId(serial: number): string {
 	return `6750c0de${serial.toString(16).padStart(16, "0")}`;
 }
 
-function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Promise<void> } {
+function startKomodo(timing: LoopbackTiming, containers: string): { readonly url: string; stop(): Promise<void> } {
 	const deployments = new Map<string, Deployment>();
 	const updates = new Map<string, DeployUpdate>();
 	let serial = 1;
@@ -54,6 +58,15 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 	const find = (key: string): Deployment | undefined =>
 		deployments.get(key) ?? [...deployments.values()].find((deployment) => deployment.id === key);
 	const resource = (deployment: Deployment) => ({ _id: { $oid: deployment.id }, name: deployment.name, config: deployment.config });
+	const markDeployed = async (deployment: Deployment): Promise<void> => {
+		deployment.deployed = true;
+		const mounted = /^["']?([^"':]+)["']?:/.exec(z.string().parse(deployment.config.volumes))?.[1];
+		if (mounted === undefined) return;
+		const link = path.join(containers, deployment.name);
+		await mkdir(mounted, { recursive: true });
+		await rm(link, { force: true });
+		await symlink(mounted, link);
+	};
 	const absent = (key: string): Response => Response.json({ error: `Did not find any Deployment matching ${key}` }, { status: 500 });
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -104,16 +117,20 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 						success: !(timing.failRedeploy && deploys > 1),
 					};
 					updates.set(update.id, update);
-					return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
+					if (timing.deployMs > 0) return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
+					if (update.success) await markDeployed(deployment);
+					else deployment.deployed = false;
+					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetUpdate": {
 					const update = updates.get(UpdateIdParams.parse(params).id);
 					if (update === undefined) return Response.json({ error: "no such update" }, { status: 500 });
 					if (Date.now() < update.doneAt) return Response.json({ _id: { $oid: update.id }, status: "InProgress" });
-					if (update.success) update.deployment.deployed = true;
+					if (update.success) await markDeployed(update.deployment);
 					return Response.json({ _id: { $oid: update.id }, status: "Complete", success: update.success });
 				}
 				case "GetDeploymentContainer": {
+					await timing.containerState?.();
 					const key = DeploymentParams.parse(params).deployment;
 					const deployment = find(key);
 					if (deployment === undefined) return absent(key);
@@ -125,6 +142,53 @@ function startKomodo(timing: LoopbackTiming): { readonly url: string; stop(): Pr
 		},
 	});
 	return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
+type ExecQuery = Readonly<Record<"cwd" | "variable" | "shell" | "cols" | "rows", string>>;
+
+type Exec = { readonly query: ExecQuery; shell?: Bun.Subprocess };
+
+const ExecQuerySchema = z.object({ cwd: z.string(), variable: z.string(), shell: z.string(), cols: z.string(), rows: z.string() });
+
+function startDocker(shellsFile: string): { readonly port: number; stop(): Promise<void> } {
+	const shells: number[] = [];
+	const server = Bun.serve<Exec>({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, self) {
+			const query = ExecQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+			return self.upgrade(request, { data: { query } }) ? undefined : new Response("not a WebSocket", { status: 400 });
+		},
+		websocket: {
+			open(socket) {
+				const { cwd, variable, shell, cols, rows } = socket.data.query;
+				const [name = "", value = ""] = variable.split("=");
+				const child = Bun.spawn([shell], {
+					cwd,
+					env: { PATH: process.env.PATH, TERM: "xterm", PS1: LOOPBACK_PROMPT, [name]: value },
+					terminal: { cols: Number(cols), rows: Number(rows), data: (_terminal, chunk) => void socket.send(chunk) },
+				});
+				socket.data.shell = child;
+				shells.push(child.pid);
+				appendFileSync(shellsFile, `${variable} ${child.pid}\n`);
+				void child.exited.then(async (code) => {
+					await Bun.sleep(50);
+					child.terminal?.close();
+					socket.send(String(code));
+				});
+			},
+			message: ({ data }, input) => void data.shell?.terminal?.write(input),
+		},
+	});
+	const { port } = server;
+	if (port === undefined) throw new Error("the loopback Docker daemon has no port");
+	return {
+		port,
+		stop: async () => {
+			for (const pid of shells) for (const group of sessionGroups(pid)) process.kill(-group, "SIGKILL");
+			await server.stop(true);
+		},
+	};
 }
 
 function shellWord(word: string): string {
@@ -154,7 +218,8 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 	const bin = path.join(runDir, "loopback-bin");
 	const sessions = path.join(runDir, "loopback-mutagen");
 	const endpoints = path.join(runDir, "komodo-endpoints");
-	await Promise.all([path.join(project, ".omp"), bin, sessions, endpoints].map((dir) => mkdir(dir, { recursive: true })));
+	const containers = path.join(runDir, "loopback-containers");
+	await Promise.all([path.join(project, ".omp"), bin, sessions, endpoints, containers].map((dir) => mkdir(dir, { recursive: true })));
 
 	await writeFile(path.join(project, ".omp", "remote-build.json"), `${JSON.stringify({ image: LOOPBACK_IMAGE, shell: "sh" }, null, 2)}\n`);
 	await writeFile(path.join(project, "README.md"), "# loopback remote-build project\n");
@@ -164,19 +229,41 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 	await git(["worktree", "add", "--quiet", "-b", "ui-e2e", context.cwd], project, context.env);
 
 	const flushSeconds = (timing.flushMs / 1000).toFixed(3);
+	const shellsFile = path.join(bin, "container-shells");
+	const docker = startDocker(shellsFile);
+	const tty = `${shellWord(process.execPath)} ${shellWord(path.join(import.meta.dir, "loopback-tty.ts"))}`;
 	const ssh = await script(path.join(bin, "ssh"), [
-		'while [ "$1" = -o ]; do shift 2; done',
+		"client='exec /bin/sh -c'",
+		'while :; do case "$1" in',
+		`-tt) client=${shellWord(`exec ${tty} ssh`)}; shift ;;`,
+		"-e | -o) shift 2 ;;",
+		"*) break ;;",
+		"esac; done",
 		`[ "$1" = ${LOOPBACK_SSH} ] || { echo "loopback ssh: unknown host $1" >&2; exit 255; }`,
 		"shift",
-		'exec /bin/sh -c "$*"',
+		'eval "$client \\"\\$*\\""',
+	]);
+	const containerBin = path.join(bin, "container");
+	await mkdir(containerBin);
+	if (process.platform === "darwin") await script(path.join(containerBin, "grep"), [`exec ${tty} environ ${shellWord(shellsFile)} "$2"`]);
+	await script(path.join(bin, "docker"), [
+		'case "$1 $2" in "exec -i") container=$3 ;; "exec -it") container=$6 ;; "exec -u") container=$5 ;; *) exit 2 ;; esac',
+		`cd -P ${shellWord(containers)}/"$container" 2>/dev/null || { echo "Error response from daemon: No such container: $container" >&2; exit 1; }`,
+		'case "$2" in',
+		'-i) [ "$5" = -s ] || exit 2; exec "$4" -s ;;',
+		`-it) exec ${tty} docker ${docker.port} "$PWD" "$5" "$7" ;;`,
+		`-u) shift 5; PATH=${shellWord(containerBin)}:$PATH exec "$@" ;;`,
+		"esac",
 	]);
 	const mutagen = await script(path.join(bin, "mutagen"), [
 		`sessions=${shellWord(sessions)}`,
 		'[ "$1" = sync ] || exit 2',
 		'case "$2" in',
 		`list) id=\${3#--label-selector=rb-env=}; [ ! -f "$sessions/$id" ] || cat "$sessions/$id" ;;`,
-		`create) for arg; do case "$arg" in --label=rb-env=*) id=\${arg#--label=rb-env=} ;; esac; done; printf "sync_%s\\n" "$id" > "$sessions/$id" ;;`,
-		`flush) [ -f "$sessions/\${3#sync_}" ] || exit 1; sleep ${flushSeconds} ;;`,
+		`create) for arg; do case "$arg" in --label=rb-env=*) id=\${arg#--label=rb-env=} ;; esac; from=$to; to=$arg; done`,
+		`ln -s "$from" "$sessions/$id.from"; ln -s "\${to#*:}" "$sessions/$id.to"; printf "sync_%s\\n" "$id" > "$sessions/$id" ;;`,
+		`flush) id=\${3#sync_}; [ -f "$sessions/$id" ] || exit 1; sleep ${flushSeconds}; mkdir -p "$(readlink "$sessions/$id.to")"`,
+		'tar -C "$sessions/$id.from/" -cf - --exclude ./.git . | tar -C "$sessions/$id.to/" -xf - ;;',
 		"*) exit 2 ;;",
 		"esac",
 	]);
@@ -188,13 +275,8 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 		"*) exit 3 ;;",
 		"esac",
 	]);
-	const km = await script(path.join(bin, "km"), [
-		'[ "$1" = exec ] || exit 2',
-		`[ "$KOMODO_CLI_KEY" = ${API_KEY} ] || { echo "loopback km: no Komodo credentials" >&2; exit 3; }`,
-		`PS1=${shellWord(LOOPBACK_PROMPT)} exec /bin/sh -i`,
-	]);
 
-	const komodo = startKomodo(timing);
+	const komodo = startKomodo(timing, containers);
 	await writeFile(
 		path.join(endpoints, `${ENDPOINT}.toml`),
 		[`host = "${komodo.url}"`, `bao_path = "${BAO_PATH}"`, 'key_field = "KOMODO_KEY"', 'secret_field = "KOMODO_SECRET"', ""].join("\n"),
@@ -206,11 +288,16 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 				ssh: LOOPBACK_SSH,
 				remoteRoot: path.join(runDir, "remote"),
 				komodo: { endpoint: ENDPOINT, server: LOOPBACK_SERVER, endpointsDir: endpoints },
-				bin: { km, mutagen, baoExec },
+				bin: { mutagen, baoExec },
 			},
 			null,
 			2,
 		)}\n`,
 	);
-	return { env: { PATH: `${path.dirname(ssh)}:${context.env.PATH ?? ""}` }, cleanup: () => komodo.stop() };
+	return {
+		env: { PATH: `${path.dirname(ssh)}:${context.env.PATH ?? ""}` },
+		cleanup: async () => {
+			await Promise.all([komodo.stop(), docker.stop()]);
+		},
+	};
 }

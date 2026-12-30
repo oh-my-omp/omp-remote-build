@@ -94,12 +94,12 @@ const TRACE_BOUNDARIES = {
 			ssh: "stub-host",
 			remoteRoot: remote,
 			komodo: { endpoint: "stub", server: "stub-server", endpointsDir: dir },
-			bin: { km: "km", mutagen, baoExec: "bao-exec" },
+			bin: { mutagen, baoExec: "bao-exec" },
 		},
 		drift: [
 			"loadHost reading the real <agentDir>/remote-build.json: the bin defaults, the ~/ expansion of komodo.endpointsDir and the remoteRoot checks never run on this literal",
 			"ssh is stub-host, which names no ssh_config entry and which the script never reads, so an alias, user@host or a port reaches no resolution",
-			"komodo, bin.km and bin.baoExec are placeholders no traced call reads; src/komodo.test.ts drives them against a Komodo stub",
+			"komodo and bin.baoExec are placeholders no traced call reads; src/komodo.test.ts drives them against a Komodo stub",
 		],
 		backstop:
 			"loadHost has no automated test; a real omp session loading the user's remote-build.json (omp-maintenance e2e) before a release",
