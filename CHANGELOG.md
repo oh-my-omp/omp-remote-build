@@ -35,7 +35,7 @@
 - `remote_env_init` recreates only the calling agent's container, and the preparer works in a container of its own
 - After the bootstrap command succeeded for a copy of the worktree and an image, the container of an agent that starts later does not repeat it. Agents that start at the same time before that each run it, and every `remote_env_init` runs it again
 - `.omp/remote-build.json` is read again at every preparation
-- A subagent with an isolated worktree removes its sync session and remote copy when it ends
+- A subagent with an isolated worktree removes its sync session and remote copy when it ends. When the build host refuses the connection, the removal is tried again for about half a minute
 - What can stay behind: after omp crashes, the Komodo record (delete it in Komodo); when omp quits during a deploy, possibly the record; after a dropped network, the container until the build host notices; a subagent that ends its turn without handing in a result gets a new container when it goes on
 - Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@c96d107.
 

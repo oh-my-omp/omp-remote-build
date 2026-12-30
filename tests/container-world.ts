@@ -59,6 +59,7 @@ export interface ContainerWorld {
 	created(): Promise<string[]>;
 	syncCreations(): Promise<number>;
 	dropNextDeploy(fate: "lost" | "late"): void;
+	refuseSsh(times: number): Promise<() => Promise<number>>;
 	holdSyncCreation(): Promise<{ readonly creator: Promise<number>; release(): Promise<void> }>;
 	readonly images: Set<string>;
 	dispose(): Promise<void>;
@@ -190,6 +191,11 @@ export async function openWorld(): Promise<ContainerWorld> {
 		syncCreations: async () => (await lines("loopback-mutagen/creations")).length,
 		dropNextDeploy: (fate) => {
 			dropping = fate;
+		},
+		refuseSsh: async (times) => {
+			const refusals = path.join(root, "loopback-refusals");
+			await Promise.all(Array.from({ length: times }, (_, index) => writeFile(path.join(refusals, String(index)), "")));
+			return async () => (await readdir(refusals)).length;
 		},
 		holdSyncCreation: async () => {
 			const held = path.join(root, "loopback-mutagen/held");

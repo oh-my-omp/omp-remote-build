@@ -287,8 +287,11 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 	const containers = path.join(runDir, "loopback-containers");
 	const records = path.join(runDir, "loopback-deployments");
 	const labels = path.join(runDir, "loopback-labels");
+	const refusals = path.join(runDir, "loopback-refusals");
 	await Promise.all(
-		[path.join(project, ".omp"), bin, sessions, endpoints, containers, records, labels].map((dir) => mkdir(dir, { recursive: true })),
+		[path.join(project, ".omp"), bin, sessions, endpoints, containers, records, labels, refusals].map((dir) =>
+			mkdir(dir, { recursive: true }),
+		),
 	);
 
 	await writeFile(path.join(project, ".omp", "remote-build.json"), `${JSON.stringify({ image: LOOPBACK_IMAGE, shell: "sh" }, null, 2)}\n`);
@@ -303,6 +306,7 @@ export async function startLoopbackHost(context: UiE2eFixtureContext, timing: Lo
 	const docker = startDocker(shellsFile);
 	const tty = `${shellWord(process.execPath)} ${shellWord(path.join(import.meta.dir, "loopback-tty.ts"))}`;
 	const ssh = await script(path.join(bin, "ssh"), [
+		`for refusal in ${shellWord(refusals)}/*; do [ ! -e "$refusal" ] || { rm "$refusal"; echo "loopback ssh: connection reset" >&2; exit 255; }; done`,
 		"client='exec /bin/sh -c'",
 		'while :; do case "$1" in',
 		`-tt) client=${shellWord(`exec ${tty} ssh`)}; shift ;;`,
