@@ -136,10 +136,18 @@ function fieldLabel(key: ReportKey): string {
 			return tr("preparer report", "准备器报告");
 		case "usage":
 			return tr("usage", "用法");
+		case "preparer_history":
+			return tr("preparer history", "准备器过程");
+		case "preparer":
+			return tr("preparer", "准备器");
+		case "elapsed":
+			return tr("elapsed", "已用时间");
 		case "candidate":
 			return tr("candidate", "候选");
 		case "result":
 			return tr("result", "结果");
+		case "not_passed":
+			return tr("not passed", "未通过");
 		case "toolchain":
 			return tr("toolchain", "工具链");
 		case "packages":

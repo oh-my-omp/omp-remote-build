@@ -45,6 +45,7 @@ test("a tail keeps only the last 80 lines of the output inside a three-backtick 
 test("the preparer report formats its fields with a verified list, or 'verified: none' when nothing was verified", () => {
 	const report = {
 		result: "success" as const,
+		not_passed: [],
 		toolchain: "bun 1.3",
 		packages: "official: git; aur -bin: none; compiled from source: none",
 		bootstrap: "bun install",
@@ -66,6 +67,14 @@ test("the preparer report formats its fields with a verified list, or 'verified:
 		].join("\n"),
 	);
 	expect(formatReport(preparerReportFields({ ...report, verified: [] }))).toContain("\nverified: none\n");
+	const unfinished = {
+		...report,
+		result: "partial" as const,
+		not_passed: [{ command: "bun run e2e", exit_code: 1, reason: "needs a token" }],
+	};
+	expect(formatReport(preparerReportFields(unfinished))).toStartWith(
+		"result: partial\nnot_passed:\n- `bun run e2e` -> exit 1 (needs a token)\ntoolchain: bun 1.3\n",
+	);
 });
 
 test("report details parse back into fields and reject a free-text report", () => {

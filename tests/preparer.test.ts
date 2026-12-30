@@ -5,14 +5,16 @@ import * as codingAgent from "@oh-my-pi/pi-coding-agent";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
-import { type PreparerReport, runPreparer } from "../src/preparer.ts";
+import { type PreparerReport, preparerSession, runPreparer } from "../src/preparer.ts";
 import type { PreparedEnv } from "../src/types.ts";
 import { type ContainerWorld, MAIN_AGENT, openWorld } from "./container-world.ts";
 import { call, conversationText, lastResult, offeredTools, runTold, type Script, scriptModel } from "./scripted-model.ts";
 
 const REPORT: PreparerReport = {
 	result: "partial",
+	not_passed: [],
 	toolchain: "sh",
 	packages: "none",
 	bootstrap: "none",
@@ -44,9 +46,15 @@ async function prepare(env: PreparedEnv, script: Script): Promise<PreparerReport
 			runSubprocess: (options) => codingAgent.runSubprocess({ ...options, asyncJobManager: jobs, enableMCP: false }),
 		},
 	});
-	const ctx = stubExtensionContext({ cwd: world.cwd, agent: MAIN_AGENT, model: scripted.model, modelRegistry: scripted.registry });
+	const ctx = stubExtensionContext({
+		cwd: world.cwd,
+		sessionManager: SessionManager.inMemory(world.cwd),
+		agent: MAIN_AGENT,
+		model: scripted.model,
+		modelRegistry: scripted.registry,
+	});
 	try {
-		return await runPreparer(pi, ctx, env, undefined);
+		return await runPreparer(pi, ctx, env, { session: preparerSession(ctx, env), onActivity: () => {}, signal: undefined });
 	} finally {
 		scripted.unregister();
 		resetSettingsForTest();

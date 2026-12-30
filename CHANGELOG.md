@@ -21,11 +21,15 @@
 - A subagent in a remote-build worktree, the preparer included, is told once how to run commands in its own container with `bash`: `ssh -o BatchMode=yes <ssh> docker exec -i rb-<id>-<agent>-<tag> <shell> -s` with the commands as a here-document. The commands run in the container's working directory, and `bash` returns their output and real exit code. A command still running after 60 s returns a job ID first and delivers both when it ends; `bash` ends a command after 300 s, also in the background, unless its `timeout` parameter, at most 3600, says otherwise
 - `monitor` and the exit wake of `set_on_exit` work for container sessions
 - A container session's history and final screen are kept with the conversation and stay readable at its `term://` address after it closes and after the conversation is resumed; without a session file (`--no-session`) they are readable until omp quits
+- While the preparer runs, the `remote_env_init` card shows which tool it is running and the elapsed time
+- The preparer's conversation is saved with the session: `history://<preparer id>` shows everything it did, also after it ended. When `remote_env_init` fails after the preparer started, the report gives the address as `preparer_history`. Without a session file (`--no-session`) there is none
+- The preparer's report lists the commands that did not pass under `not_passed`, each with its exit code and the reason
 
 ### Changed
 
 - `container_exec` is shown with the same card as local terminals
 - The preparer installs, builds and tests in the container with `bash` instead of container sessions
+- When the preparer leaves a usable environment in which some project commands did not pass for a reason outside it (`result: partial`), `remote_env_init` now publishes it and returns `status: ready`, as long as the last image build succeeded. It used to discard the environment. `result: failed`, which means there is no usable environment, still publishes nothing
 - A subagent's `remote_env_init` report says to run project commands with `bash`
 - A container session closes as soon as its shell exits; its final screen is in the result of the call that saw the exit and at its `term://` address
 - A container session reports the exit code of its shell instead of the local client's
