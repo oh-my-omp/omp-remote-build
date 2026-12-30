@@ -61,7 +61,10 @@ const REMOVE_WHEN_CLOSED = [
 	"trap '' HUP INT TERM",
 	"cat >/dev/null",
 	'"$1" sync terminate "$2"',
-	'printf "%s\\n" "$4" | ssh -o BatchMode=yes -o ControlPath=none "$3" sh',
+	'for pause in 1 2 4 8 16 0; do printf "%s\\n" "$4" | ssh -o BatchMode=yes -o ControlPath=none -o ConnectTimeout=10 "$3" sh',
+	"[ $? -eq 255 ] || break",
+	"sleep $pause",
+	"done",
 ].join("; ");
 
 export interface SyncHold {

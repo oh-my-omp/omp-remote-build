@@ -219,6 +219,20 @@ test("an isolated subagent's end removes sync session, remote copy and bootstrap
 	]);
 }, 30_000);
 
+test("an isolated subagent's remote copy and bootstrap mark are removed although the build host refuses the first connections", async () => {
+	const { remoteRoot } = await loadHost();
+	const worktree = await newWorktree();
+	await configure(worktree, { image: "ui-e2e/loopback:1", bootstrap: "true" });
+	const copy = path.join(remoteRoot, envIdFor(worktree));
+	const kid = await startAgent(worktree, subagent("Kid"), "isolated");
+	await kid.use();
+	expect([existsSync(copy), existsSync(`${copy}.bootstrap`)]).toEqual([true, true]);
+	const refusalsLeft = await world.refuseSsh(2);
+	await kid.fire(END);
+	expect(await refusalsLeft()).toBe(0);
+	expect([existsSync(copy), existsSync(`${copy}.bootstrap`)]).toEqual([false, false]);
+}, 30_000);
+
 test("only an isolated subagent syncs at its start, without a container, and removes the sync when it ends unused", async () => {
 	const [shared, isolated] = [await newWorktree(), await newWorktree()];
 	const synced = async (worktree: string): Promise<boolean> => (await world.syncs()).some((name) => name.startsWith(envIdFor(worktree)));
