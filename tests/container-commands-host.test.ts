@@ -168,6 +168,19 @@ describe("a subagent run by omp's executor", () => {
 		expect(output).toContain("[exit code 3]");
 	}, 20_000);
 
+	test("without an isolated worktree of its own, but in that of the agent that started it, runs the told command with bash", async () => {
+		const workspace = await world.isolate("Outer");
+		let output = "";
+		const run = await start(workspace, "shared", (turn, context) => {
+			if (turn === 1) return runTold(context, "pwd\necho nested-$((40+2))\nexit 5");
+			output = lastResult(context, "bash");
+			return YIELD_DONE;
+		});
+		expect((await run.result).exitCode).toBe(0);
+		expect(output).toContain(`${(await world.ensureEnv(workspace)).remotePath}\nnested-42\n`);
+		expect(output).toContain("[exit code 5]");
+	}, 20_000);
+
 	test("learns from the refusal that the image is missing, prepares it with remote_env_init and repeats the command", async () => {
 		const worktree = await world.addWorktree("unprepared");
 		await writeFile(path.join(worktree, ".omp", "remote-build.json"), JSON.stringify({ shell: "sh", dockerfile: "Dockerfile" }));
