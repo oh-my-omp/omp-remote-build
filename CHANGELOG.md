@@ -49,6 +49,7 @@
 - When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 - Several sync sessions created for one worktree at the same moment no longer make every later preparation fail
+- An agent started by a subagent with an isolated worktree can use remote builds in that worktree: it is told its container command and gets a container of its own. It used to be refused because the worktree was taken for the project's main checkout
 
 ## [0.4.2] - 2026-12-26
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { ISOLATION_OWNER_FILE } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { runOnce } from "./containers.ts";
 import { bootstrapMarkOf, type MountedCopy } from "./hold.ts";
 import { loadHost } from "./host.ts";
@@ -22,8 +23,13 @@ export async function mainCheckout(cwd: string): Promise<string> {
 	return common.replace(/\/\.git$/, "");
 }
 
+function isIsolatedWorkspace(root: string): boolean {
+	return existsSync(join(dirname(root), ISOLATION_OWNER_FILE));
+}
+
 export async function isMainCheckout(root: string): Promise<boolean> {
-	return realpathSync.native(root) === realpathSync.native(await mainCheckout(root));
+	const checkout = realpathSync.native(root);
+	return !isIsolatedWorkspace(checkout) && checkout === realpathSync.native(await mainCheckout(checkout));
 }
 
 export function shortHash(text: string, length: number): string {

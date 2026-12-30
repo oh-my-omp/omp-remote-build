@@ -11,6 +11,8 @@ import { loadConfig } from "../src/config.ts";
 import { envIdFor } from "../src/environment.ts";
 import { loadHost } from "../src/host.ts";
 import remoteBuild from "../src/index.ts";
+import { PREPARER_AGENT_NAME } from "../src/preparer.ts";
+import { BASE_IMAGE } from "../src/project.ts";
 import type { AgentName, Project } from "../src/types.ts";
 import { alive, type ContainerWorld, gone, MAIN_AGENT, openWorld, subagent, textOf, waitFor } from "./container-world.ts";
 
@@ -18,6 +20,7 @@ type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type Execute = (id: string, params: unknown, signal: undefined, update: undefined, ctx: ExtensionContext) => Promise<unknown>;
 
 interface Agent {
+	readonly reminder: string;
 	readonly told: string;
 	fire(event: Readonly<Record<string, unknown>> & { readonly type: string }): Promise<unknown>;
 	use(): Promise<string>;
@@ -86,8 +89,10 @@ async function startAgent(
 	const fire: Agent["fire"] = async (event) => handlers.get(event.type)?.(event, ctx);
 	await fire({ type: "session_start" });
 	const prompted = await fire({ type: "before_agent_start", prompt: "x" });
-	const told = /docker exec -i (\S+)/.exec(JSON.stringify(prompted ?? ""))?.[1] ?? "";
+	const reminder = JSON.stringify(prompted ?? "");
+	const told = /docker exec -i (\S+)/.exec(reminder)?.[1] ?? "";
 	const agent: Agent = {
+		reminder,
 		told,
 		fire,
 		use: async () => {
@@ -243,6 +248,69 @@ test("only an isolated subagent syncs at its start, without a container, and rem
 	expect(await world.records()).toEqual([]);
 	await kid.fire(END);
 	expect(await synced(isolated)).toBe(false);
+});
+
+const startedBy = (parentId: string, id: string, name = "task"): ExtensionAgentIdentity => ({ kind: "sub", id, name, depth: 2, parentId });
+
+test("an agent started by an isolated subagent has a container of its own in that workspace, and its end leaves its parent's container, program, sync and copy", async () => {
+	const workspace = await world.isolate("Outer");
+	const id = envIdFor(workspace);
+	const { remoteRoot } = await loadHost();
+	const copy = path.join(remoteRoot, id);
+	const synced = async (): Promise<boolean> => (await world.syncs()).some((name) => name.startsWith(id));
+	const outer = await startAgent(workspace, subagent("Outer"), "isolated");
+	const inner = await startAgent(workspace, startedBy("Outer", "Inner"));
+	const [outers, inners] = [await initialised(outer), await initialised(inner)];
+	expect(inners).toBe(inner.told);
+	expect(inners).toMatch(new RegExp(`^rb-${id}-inner-[0-9a-f]{8}$`));
+	expect(await world.containers()).toEqual([inners, outers].sort());
+	const program = Bun.spawn(["docker", "exec", "-i", outers, "sh", "-s"], { stdin: "pipe", stdout: "pipe" });
+	const answers = program.stdout.getReader();
+	const answer = async (text: string): Promise<string> => {
+		program.stdin.write(`echo ${text}\n`);
+		await program.stdin.flush();
+		return new TextDecoder().decode((await answers.read()).value);
+	};
+	expect(await answer("before")).toBe("before\n");
+	await writeFile(path.join(copy, "built"), "");
+
+	await inner.fire(END);
+	expect(await world.containers()).toEqual([outers]);
+	expect(await world.records()).toEqual([outers]);
+	expect(await synced()).toBe(true);
+	expect(await answer("after")).toBe("after\n");
+
+	expect(inner.reminder).toContain("Files in the working directory are still there");
+	await inner.use();
+	expect(existsSync(path.join(copy, "built"))).toBe(true);
+	await inner.fire(END);
+
+	await outer.fire(END);
+	expect(await program.exited).not.toBe(0);
+	expect(await synced()).toBe(false);
+	expect(existsSync(copy)).toBe(false);
+}, 30_000);
+
+test("a preparer started in an isolated workspace is told its container and builds a candidate there", async () => {
+	const workspace = await world.isolate("Preparing");
+	await configure(workspace, {});
+	const preparer = await startAgent(workspace, startedBy("Preparing", "rb-prep", PREPARER_AGENT_NAME));
+	expect(preparer.told).toMatch(new RegExp(`^rb-${envIdFor(workspace)}-preparer-[0-9a-f]{8}$`));
+	const report = await preparer.call("remote_env_build_image", { dockerfile: `FROM ${BASE_IMAGE}\n`, no_bootstrap: true });
+	expect(report).toContain(`container: ${preparer.told} recreated from`);
+	expect(await world.containers()).toEqual([preparer.told]);
+}, 30_000);
+
+test("in the project's main checkout an agent is told no container command and refused with the reason", async () => {
+	const main = path.join(world.root, "project");
+	for (const identity of [MAIN_AGENT, subagent("Kid")]) {
+		const agent = await startAgent(main, identity);
+		expect(agent.told).toBe("");
+		const report = await agent.call("remote_env_init");
+		expect(report).toContain("status: failed");
+		expect(report).toContain(`remote-build environments exist only in git worktrees; ${main} is the main checkout`);
+	}
+	expect(await world.records()).toEqual([]);
 });
 
 test("a Dockerfile project is refused until its image exists, then started from it, bootstrapped once per copy", async () => {

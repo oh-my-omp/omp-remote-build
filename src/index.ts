@@ -62,7 +62,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 	const projectOf = async (ctx: ExtensionContext): Promise<Project> => {
 		const project = await projectConfig(ctx.cwd);
 		if (project === undefined) throw new Error(`${ctx.cwd} is not in a remote-build project (no ${CONFIG_PATH})`);
-		if (!isIsolatedSubagent(ctx) && (await isMainCheckout(project.root))) {
+		if (await isMainCheckout(project.root)) {
 			throw new Error(`remote-build environments exist only in git worktrees; ${project.root} is the main checkout`);
 		}
 		return project;
@@ -70,8 +70,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 
 	const containerGuide = async (ctx: ExtensionContext, project: Project): Promise<string | undefined> => {
 		if (ctx.agent.kind !== "sub") return undefined;
-		const isolated = isIsolatedSubagent(ctx);
-		if (!isolated && (await isMainCheckout(project.root))) return undefined;
+		if (await isMainCheckout(project.root)) return undefined;
 		let host: HostConfig;
 		try {
 			host = await loadHost();
@@ -87,7 +86,7 @@ export default function remoteBuild(pi: ExtensionAPI) {
 			},
 			{
 				prepareTool: ctx.agent.name === PREPARER_AGENT_NAME ? "remote_env_build_image" : "remote_env_init",
-				hostCopy: isolated ? "deleted" : "kept",
+				hostCopy: isIsolatedSubagent(ctx) ? "deleted" : "kept",
 			},
 		);
 	};
