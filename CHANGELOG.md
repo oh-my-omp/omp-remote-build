@@ -28,12 +28,19 @@
 - A subagent's `remote_env_init` report says to run project commands with `bash`
 - A container session closes as soon as its shell exits; its final screen is in the result of the call that saw the exit and at its `term://` address
 - A container session reports the exit code of its shell instead of the local client's
+- Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@c96d107.
 
 ### Fixed
 
 - Every `container_exec` starts a shell of its own in the container. Sessions in one container used to share one shell, with its directory, variables, input and screen
 - When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
+
+## [0.4.2] - 2026-12-26
+
+### Changed
+
+- Updated the shared copies of `internal-url.ts`, `tool-entry.ts` to oh-my-omp/shared@afd2c4e.
 
 ## [0.4.1] - 2026-12-26
 
