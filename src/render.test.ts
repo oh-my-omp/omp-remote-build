@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { AgentToolResult, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resolveChildren, setNativeRenderingForTest, type UiKind, type UiNode, type UiProps } from "@oh-my-pi/pi-tui";
 import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
 import { registerContainerTools } from "./container-tools.ts";
@@ -43,7 +42,7 @@ const env: PreparedEnv = {
 		ssh: "build",
 		remoteRoot: "/srv/rb",
 		komodo: { endpoint: "e", server: "s", endpointsDir: "/tmp" },
-		bin: { km: "/usr/bin/false", mutagen: "/usr/bin/false", baoExec: "/usr/bin/false" },
+		bin: { mutagen: "/usr/bin/false", baoExec: "/usr/bin/false" },
 	},
 };
 
@@ -89,28 +88,29 @@ function strings(value: unknown): string[] {
 	return nodesIn(value).flatMap((node) => JSON.stringify(node.props()).match(/"(?:[^"\\]|\\.)*"/g) ?? []);
 }
 
-function sessionResult(output: string, transport: unknown): AgentToolResult<unknown> {
+const JOB_ID = "00c0de0000000003";
+
+function sessionResult(output: string, ending: Readonly<Record<string, unknown>>): AgentToolResult<unknown> {
 	return {
-		content: [
-			{
-				type: "text",
-				text: `[running] session_id: 3\nlog_path: /tmp/c.log\nnote: km always exits 0\n---\n${output}`,
-			},
-		],
+		content: [{ type: "text", text: `[running] job_id: ${JOB_ID}\n---\n${output}` }],
 		details: {
-			session_id: 3,
-			transport,
+			operation: "bash",
+			job_id: JOB_ID,
+			terminal_url: `term://${JOB_ID}`,
 			output,
 			log_path: "/tmp/c.log",
 			cwd: env.root,
-			command: "bash",
-			output_bytes_total: output.length,
-			omitted_bytes: 0,
-			truncated: false,
-			failure_message: null,
-			note: "km always exits 0",
+			command: "ssh build docker exec -it rb-e1 bash",
+			...ending,
 		},
 	};
+}
+
+const RUNNING = { status: "running", running: true };
+const EXITED = { status: "exited", running: false, exit_code: 0 };
+
+function shown(node: UiNode): string {
+	return strings(node).join(" ");
 }
 
 function fakeContext(): ExtensionContext {
@@ -124,63 +124,39 @@ function fakeContext(): ExtensionContext {
 const previousLang = process.env.OMOMP_LANG;
 
 beforeEach(() => {
-	InternalUrlRouter.resetForTests();
 	process.env.OMOMP_LANG = "en";
 });
 
 afterEach(() => {
-	InternalUrlRouter.resetForTests();
 	setNativeRenderingForTest(false);
 	if (previousLang === undefined) delete process.env.OMOMP_LANG;
 	else process.env.OMOMP_LANG = previousLang;
 });
 
-test("in Tern a container_exec card body is the container screen as ansi plus session fields, never the content markers", () => {
+test("a container_exec card in Tern shows the shell input, the container screen and the terminal's id, never the content markers", () => {
 	setNativeRenderingForTest(true);
 	const exec = tool("container_exec");
-	expect(exec.renderCall?.({ input: "ls\n" }, collapsed, theme)).toBeUndefined();
-	const body = only(exec.renderResult?.(sessionResult("exec-42\n$ ", { status: "running" }), collapsed, theme, { input: "ls\n" }));
-	expect(kinds(body)).toEqual(["ansi", "kv"]);
-	const [screen, fields] = body.children();
-	expect(propsOf(screen!, "ansi")).toMatchObject({ text: "exec-42\n$ ", follow: false, preview: { lines: 8 } });
-	expect(propsOf(fields!, "kv").items).toEqual([
-		{ k: "session", v: "3" },
-		{ k: "log", v: "/tmp/c.log" },
-		{ k: "transport", v: "running" },
-	]);
-	const shown = strings(body).join(" ");
-	for (const marker of ["[running]", "note:", "---", "session_id:"]) expect(shown).not.toContain(marker);
+	const call = only(exec.renderCall?.({ input: "ls\n" }, collapsed, theme));
+	expect(propsOf(call.children()[0]!, "code")).toMatchObject({ text: "$ ls" });
+	const body = only(exec.renderResult?.(sessionResult("exec-42\n$ ", RUNNING), collapsed, theme, { input: "ls\n" }));
+	expect(kinds(body)).toEqual(["code", "ansi", "text"]);
+	expect(propsOf(body.children()[1]!, "ansi").text).toBe("exec-42\n$ ");
+	expect(shown(body)).toContain(`background · terminal ${JOB_ID}`);
+	for (const marker of ["[running]", "---", "job_id:"]) expect(shown(body)).not.toContain(marker);
 });
 
-test("in the terminal a container card starts with a head row: status glyph, label, then the most informative argument", () => {
+test("a container_exec card in the terminal starts with the label and the input, and ends with how the session stands", () => {
 	const exec = tool("container_exec");
-	const card = only(exec.renderResult?.(sessionResult("done", { status: "running" }), collapsed, theme, { input: "make\ttest\n" }));
-	expect(kinds(card)).toEqual(["row", "col"]);
-	const head = card.children()[0]!;
-	expect(kinds(head)).toEqual(["text", "text", "text"]);
-	const [, label, summary] = head.children();
-	expect(propsOf(label!, "text").spans).toEqual([{ t: "Container exec", s: "toolTitle strong" }]);
-	expect(propsOf(summary!, "text").spans).toEqual([{ t: "make test", s: "muted" }]);
-	expect(kinds(card.children()[1]!)).toEqual(["ansi", "kv"]);
+	const card = only(exec.renderResult?.(sessionResult("bye", EXITED), collapsed, theme, { input: "make test\nexit\n" }));
+	expect(kinds(card)).toEqual(["row", "ansi", "text"]);
+	const [, label, summary] = card.children()[0]!.children();
+	expect(propsOf(label!, "text").spans).toEqual([{ t: "Container exec", s: "strong" }]);
+	expect(propsOf(summary!, "text").spans).toEqual([{ t: "make test exit", s: "muted" }]);
+	expect(shown(card.children()[2]!)).toContain("exit 0");
 
-	const call = only(exec.renderCall?.({ input: "make" }, { expanded: false, isPartial: true }, theme));
-	expect(kinds(call)).toEqual(["spinner", "text", "text"]);
-});
-
-test("a streaming container update follows the screen tail under a spinner; an expanded card has no preview clamp", () => {
-	const write = tool("container_write_stdin");
-	const args = { session_id: 3, text: "echo hi", enter: true };
-	const partial = only(write.renderResult?.(sessionResult("hi", { status: "running" }), { expanded: false, isPartial: true }, theme, args));
-	const [head, body] = partial.children();
-	expect(head!.children()[0]!.kind).toBe("spinner");
-	expect(propsOf(head!.children()[2]!, "text").spans).toEqual([{ t: "session 3 · echo hi · enter", s: "muted" }]);
-	expect(propsOf(body!.children()[0]!, "ansi")).toMatchObject({ follow: true });
-
-	setNativeRenderingForTest(true);
-	const exited = { status: "exited", km_exit_code: 0, signal: null };
-	const expanded = only(write.renderResult?.(sessionResult("bye", exited), { expanded: true, isPartial: false }, theme, args));
-	expect(propsOf(expanded.children()[0]!, "ansi").preview).toBeUndefined();
-	expect(propsOf(expanded.children()[1]!, "kv").items.at(-1)).toEqual({ k: "transport", v: "exited (km 0)" });
+	expect(shown(only(exec.renderCall?.({}, collapsed, theme)))).toContain("# interactive shell");
+	process.env.OMOMP_LANG = "zh";
+	expect(shown(only(exec.renderCall?.({}, collapsed, theme)))).toContain("# 交互式 shell");
 });
 
 test("in Tern a remote_env_init card body is the report fields as kv and each output tail as code, without fences", () => {
@@ -243,12 +219,23 @@ test("a failed remote_env_init returns its failed report as an error result with
 	);
 });
 
-test("a thrown tool error keeps the generic card in Tern and shows the head and message in the terminal", () => {
+test("a refused container_exec call shows its message on a failed card", () => {
 	const exec = tool("container_exec");
 	const thrown = { content: [{ type: "text" as const, text: "Container rb-e1 is not running." }], details: {}, isError: true };
-	const card = only(exec.renderResult?.(thrown, collapsed, theme, {}));
+	for (const native of [false, true]) {
+		setNativeRenderingForTest(native);
+		const card = shown(only(exec.renderResult?.(thrown, collapsed, theme, {})));
+		expect(card).toContain("Container rb-e1 is not running.");
+		expect(card).toContain("failed");
+	}
+});
+
+test("a thrown remote_env_init error keeps the generic card in Tern and shows the head and message in the terminal", () => {
+	const init = tool("remote_env_init");
+	const thrown = { content: [{ type: "text" as const, text: "no such host" }], details: {}, isError: true };
+	const card = only(init.renderResult?.(thrown, collapsed, theme, {}));
 	expect(kinds(card)).toEqual(["row", "text"]);
-	expect(strings(card.children()[1]).join(" ")).toContain("Container rb-e1 is not running.");
+	expect(shown(card.children()[1]!)).toContain("no such host");
 	setNativeRenderingForTest(true);
-	expect(exec.renderResult?.(thrown, collapsed, theme, {})).toBeUndefined();
+	expect(init.renderResult?.(thrown, collapsed, theme, {})).toBeUndefined();
 });
