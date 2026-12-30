@@ -1,12 +1,21 @@
 import { z } from "@oh-my-pi/omptype/zod";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import { tr } from "../omomp-shared/i18n.ts";
 import { omompTool } from "../omomp-shared/tool-entry.ts";
 import type { AgentEnvironments } from "./agent-environments.ts";
 import { CONFIG_PATH, GENERATED_DOCKERFILE, PREPARER_REPORT, publishPreparedImage, readPreparerReport } from "./config.ts";
 import { mainCheckout, prepareDir, projectIdFor, runBootstrap } from "./environment.ts";
 import { imageExists } from "./komodo.ts";
-import { PREPARER_AGENT_NAME, preparerReportFields, runPreparer } from "./preparer.ts";
+import {
+	PREPARER_AGENT_NAME,
+	type PreparerActivity,
+	type PreparerSession,
+	preparerHistory,
+	preparerReportFields,
+	preparerSession,
+	runPreparer,
+} from "./preparer.ts";
 import { BASE_IMAGE, buildProjectImage, ensureBaseImage, projectImage, resolveDockerfile, sha256, stageBases } from "./project.ts";
 import { readRemoteFile, removeRemoteDir, writeRemoteFile } from "./remote-files.ts";
 import { reportHooks, toolLabel } from "./render.ts";
@@ -108,18 +117,21 @@ const INIT_KEYS = [
 	"bootstrap_output_tail",
 	"preparer_report",
 	"usage",
+	"preparer_history",
 ] as const satisfies readonly ReportKey[];
 
 type InitFields = Partial<Record<(typeof INIT_KEYS)[number], ReportValue>>;
 
-function initReport(status: "ready" | "failed", fields: InitFields, error?: string): Report {
-	const report: ReportField[] = [field("status", lineValue(status))];
-	for (const key of INIT_KEYS) {
+function initFields(fields: InitFields): Report {
+	return INIT_KEYS.flatMap((key) => {
 		const value = fields[key];
-		if (value !== undefined) report.push(field(key, value));
-	}
-	if (error !== undefined) report.push(field("error", lineValue(error)));
-	return report;
+		return value === undefined ? [] : [field(key, value)];
+	});
+}
+
+function initReport(status: "ready" | "failed", fields: InitFields, error?: string): Report {
+	const failure = error === undefined ? [] : [field("error", lineValue(error))];
+	return [field("status", lineValue(status)), ...initFields(fields), ...failure];
 }
 
 function reportResult(report: Report, isError: boolean): AgentToolResult<ReportDetails> {
@@ -148,30 +160,47 @@ async function deployAndBootstrap(
 	return bootstrap === null ? null : runBootstrap(env, image, bootstrap, signal);
 }
 
+const LAST_BUILD = "last-build";
+const BUILD_FAILED = "failed";
+const BUILD_SUCCEEDED = "succeeded";
+
+type ShowProgress = (fields: Report) => void;
+
 async function prepare(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	env: PreparedEnv,
+	session: PreparerSession,
 	report: InitFields,
+	showProgress: ShowProgress,
 	signal: AbortSignal,
 ): Promise<DockerfileRef> {
 	const dir = prepareDir(env.host, env.id);
 	await removeRemoteDir(env.host, dir);
 	const base = await ensureBaseImage(env, signal);
 	report.base_image = lineValue(`${BASE_IMAGE} (${base === "present" ? "present" : "built now"})`);
-	const run = await runPreparer(pi, ctx, env, signal);
+	const onActivity = ({ doing, elapsedMs }: PreparerActivity): void =>
+		showProgress([
+			...initFields(report),
+			field("preparer", lineValue(doing)),
+			field("elapsed", lineValue(formatDuration(Math.floor(elapsedMs / 1_000) * 1_000))),
+		]);
+	const run = await runPreparer(pi, ctx, env, { session, onActivity, signal });
 	signal.throwIfAborted();
 	const answer = formatReport(preparerReportFields(run));
 	report.preparer_report = { kind: "verbatim", text: answer };
-	if (run.result !== "success") {
-		throw new Error(`the preparer reported result: ${run.result}; nothing was published`);
-	}
-	const [dockerfile, bootstrap] = await Promise.all([
+	showProgress(initFields(report));
+	if (run.result === "failed") throw new Error("the preparer reported result: failed; nothing was published");
+	const [dockerfile, bootstrap, lastBuild] = await Promise.all([
 		readRemoteFile(env.host, `${dir}/Dockerfile`),
 		readRemoteFile(env.host, `${dir}/bootstrap`),
+		readRemoteFile(env.host, `${dir}/${LAST_BUILD}`),
 	]);
 	if (dockerfile === undefined || bootstrap === undefined) {
-		throw new Error("the preparer reported success without a successful remote_env_build_image; nothing was published");
+		throw new Error(`the preparer reported ${run.result} without a successful remote_env_build_image; nothing was published`);
+	}
+	if (run.result === "partial" && lastBuild !== BUILD_SUCCEEDED) {
+		throw new Error("the preparer reported partial, but its last remote_env_build_image failed; nothing was published");
 	}
 	const hash = sha256(dockerfile);
 	await publishPreparedImage(env.root, { dockerfile, bootstrap: bootstrap.trim() || null, report: answer, sha256: hash });
@@ -189,8 +218,10 @@ async function initEnvironment(
 	mode: InitMode,
 	signal: AbortSignal,
 	status: RemoteBuildStatus,
+	showProgress: ShowProgress,
 ): Promise<Report> {
 	const report: InitFields = {};
+	let preparer: PreparerSession | undefined;
 	const phaseText = (name: string, nameZh: string) => tr(`remote-build: init ${name}`, `remote-build：初始化${nameZh}`);
 	const initializing = status.begin(ctx.ui, phaseText("sync", "同步"));
 	const phase = (name: string, nameZh: string) => initializing.update(phaseText(name, nameZh));
@@ -219,7 +250,8 @@ async function initEnvironment(
 				if (plan.kind === "prepare") {
 					phase("preparer", "准备器");
 					report.image_source = lineValue("prepared by subagent");
-					dockerfile = await prepare(pi, ctx, env, report, signal);
+					preparer = preparerSession(ctx, env);
+					dockerfile = await prepare(pi, ctx, env, preparer, report, showProgress, signal);
 					env = await environments.synced(ctx, signal);
 				} else {
 					dockerfile = plan.dockerfile;
@@ -281,6 +313,8 @@ async function initEnvironment(
 		);
 		return initReport("ready", report);
 	} catch (error) {
+		const history = preparer === undefined ? undefined : preparerHistory(preparer);
+		if (history !== undefined) report.preparer_history = lineValue(history);
 		throw new ReportFailure(initReport("failed", report, error instanceof Error ? error.message : String(error)));
 	} finally {
 		initializing.end();
@@ -297,15 +331,16 @@ export function registerInitTools(pi: ExtensionAPI, environments: InitEnvironmen
 		docTopics: () => toolDocTopics("remote_env_init"),
 		parameters: initSchema,
 		...reportHooks("remote_env_init"),
-		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
+		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = initSchema.parse(rawParams);
 			if (ctx.agent.name === PREPARER_AGENT_NAME) {
 				throw new Error("remote_env_init is not available to the preparer; use remote_env_build_image");
 			}
 			const mode: InitMode = params.rebuild === "image" ? "rebuild-image" : params.rebuild === "prepare" ? "reprepare" : "reuse";
+			const showProgress: ShowProgress = (fields) => onUpdate?.(reportResult(fields, false));
 			return environments
 				.of(ctx)
-				.during(signal, (running) => reported(() => initEnvironment(pi, ctx, environments, mode, running, status), running));
+				.during(signal, (running) => reported(() => initEnvironment(pi, ctx, environments, mode, running, status, showProgress), running));
 		},
 	} satisfies ToolDefinition<typeof initSchema, ReportDetails> & { docTopics(): Readonly<Record<string, string>> };
 	pi.registerTool(omompTool(initTool));
@@ -338,7 +373,10 @@ export function registerInitTools(pi: ExtensionAPI, environments: InitEnvironmen
 				const image = projectImage(pid, sha256(dockerfile));
 				const dir = prepareDir(env.host, env.id);
 				return reported(async () => {
-					await writeRemoteFile(env.host, `${dir}/build/Dockerfile`, dockerfile);
+					await Promise.all([
+						writeRemoteFile(env.host, `${dir}/${LAST_BUILD}`, BUILD_FAILED),
+						writeRemoteFile(env.host, `${dir}/build/Dockerfile`, dockerfile),
+					]);
 					const build = await buildProjectImage(
 						env,
 						image,
@@ -363,11 +401,12 @@ export function registerInitTools(pi: ExtensionAPI, environments: InitEnvironmen
 					}
 					await writeRemoteFile(env.host, `${dir}/Dockerfile`, dockerfile);
 					await writeRemoteFile(env.host, `${dir}/bootstrap`, bootstrap ?? "");
+					await writeRemoteFile(env.host, `${dir}/${LAST_BUILD}`, BUILD_SUCCEEDED);
 					report.push(
 						field(
 							"candidate",
 							lineValue(
-								`this Dockerfile and bootstrap are published to ${GENERATED_DOCKERFILE} and ${CONFIG_PATH} when your final report has result: success`,
+								`this Dockerfile and bootstrap are published to ${GENERATED_DOCKERFILE} and ${CONFIG_PATH} when your final report has result: success, or result: partial with no failed build after this one`,
 							),
 						),
 					);
