@@ -620,7 +620,10 @@ export function nativeToolIncrement<P extends ToolParameters>(
 	return composedTool(session, tool, name) as ToolDefinition<P>;
 }
 
+const OMOMP_TOOL_MARK = Symbol.for("omomp-shared/omomp-tool");
+
 export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D {
+	if (Reflect.get(definition, OMOMP_TOOL_MARK) === true) return definition;
 	const descriptors = Object.getOwnPropertyDescriptors(definition);
 	const declared = descriptors.parameters;
 	if (declared !== undefined && "value" in declared) schemaOf(definition.name, declared.value);
@@ -635,5 +638,6 @@ export function omompTool<D extends OmompToolDefinitionShape>(definition: D): D 
 		...(description === undefined ? {} : { description }),
 		lenientArgValidation: { value: true, enumerable: true, writable: true, configurable: true },
 		execute: { value: execute, enumerable: true, writable: true, configurable: true },
+		[OMOMP_TOOL_MARK]: { value: true, enumerable: false, writable: false, configurable: false },
 	}) as D;
 }

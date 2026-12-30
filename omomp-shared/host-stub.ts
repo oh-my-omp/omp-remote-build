@@ -22,6 +22,9 @@ export function stubExtensionApi<Key extends keyof ExtensionAPI>(members: Pick<E
 	const given: Partial<ExtensionAPI> = members;
 	const take = <Member extends keyof ExtensionAPI>(key: Member & string): ExtensionAPI[Member] => required("ExtensionAPI", given, key);
 	return {
+		get supportsFinalToolCall() {
+			return given.supportsFinalToolCall;
+		},
 		get logger() {
 			return take("logger");
 		},
@@ -153,6 +156,9 @@ export function stubExtensionContext<Key extends keyof ExtensionContext>(members
 	const take = <Member extends keyof ExtensionContext>(key: Member & string): ExtensionContext[Member] =>
 		required("ExtensionContext", given, key);
 	return {
+		get getApprovalMode() {
+			return take("getApprovalMode");
+		},
 		get ui() {
 			return take("ui");
 		},
@@ -248,6 +254,12 @@ export function stubExtensionContext<Key extends keyof ExtensionContext>(members
 		},
 		get startLive() {
 			return given.startLive;
+		},
+		get startAsyncJob() {
+			return given.startAsyncJob;
+		},
+		get startAgent() {
+			return given.startAgent;
 		},
 		get memory() {
 			return given.memory;

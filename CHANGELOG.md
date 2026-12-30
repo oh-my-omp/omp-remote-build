@@ -37,6 +37,7 @@
 - `.omp/remote-build.json` is read again at every preparation
 - A subagent with an isolated worktree removes its sync session and remote copy when it ends
 - What can stay behind: after omp crashes, the Komodo record (delete it in Komodo); when omp quits during a deploy, possibly the record; after a dropped network, the container until the build host notices; a subagent that ends its turn without handing in a result gets a new container when it goes on
+- Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@c96d107.
 
 ### Fixed
 
@@ -44,6 +45,12 @@
 - When a container session ends, by `exit`, by a kill, with its conversation or because omp quit or crashed, everything started in it is ended in the container too, also under `nohup`, `setsid` or `sudo`. Only a program whose environment was cleared or overwritten, and whose parents in the session have all ended, keeps running, for example after `env -i server &` followed by `exit`. The shell and its programs used to keep running there
 - A `container_exec` call that is cancelled, or whose conversation ends or is switched, while it is still preparing no longer opens a container session
 - Several sync sessions created for one worktree at the same moment no longer make every later preparation fail
+
+## [0.4.2] - 2026-12-26
+
+### Changed
+
+- Updated the shared copies of `internal-url.ts`, `tool-entry.ts` to oh-my-omp/shared@afd2c4e.
 
 ## [0.4.1] - 2026-12-26
 
